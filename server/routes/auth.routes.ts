@@ -1,0 +1,326 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import type { AppConfig } from '../config.js';
+import {
+  authenticateMiddleware,
+  clearSessionCookie,
+  createSession,
+  getClientIp,
+  parseUnitsJson,
+  setSessionCookie,
+  type UserRole,
+} from '../security/auth.js';
+import { generateResetCode, hashPassword, hashToken, verifyPassword } from '../security/crypto.js';
+import { recordAuditLog } from '../security/audit.js';
+import { getIdleTimeoutMinutes } from '../db/database.js';
+import { createRateLimiter } from '../security/rate-limit.js';
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Informe um e-mail válido.'),
+  password: z.string().min(1, 'Informe a senha.'),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Informe a senha atual.'),
+  newPassword: z.string().min(8, 'A nova senha deve ter pelo menos 8 caracteres.'),
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email('Informe um e-mail válido.'),
+});
+
+const resetPasswordSchema = z.object({
+  email: z.string().trim().email('Informe um e-mail válido.'),
+  code: z.string().trim().min(4, 'Informe o código de redefinição.'),
+  newPassword: z.string().min(8, 'A nova senha deve ter pelo menos 8 caracteres.'),
+});
+
+export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
+  const router = Router();
+  const requireAuth = authenticateMiddleware(db, config);
+
+  // Throttle login attempts per IP+email to mitigate brute force (20 tries / 10 min).
+  const loginRateLimiter = createRateLimiter({
+    limit: 20,
+    windowMs: 10 * 60 * 1000,
+    keyPrefix: 'login',
+    keyGenerator: (req) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      return `${ip}|${email}`;
+    },
+  });
+
+  router.post('/login', loginRateLimiter, (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+      return;
+    }
+
+    const { email, password } = parsed.data;
+    const user = db
+      .prepare(
+        `SELECT id, name, email, password_hash, role, units_json, specialty, active, token_version
+         FROM users WHERE email = ?`
+      )
+      .get(email) as
+      | {
+          id: string;
+          name: string;
+          email: string;
+          password_hash: string;
+          role: UserRole;
+          units_json: string;
+          specialty: string;
+          active: number;
+          token_version: number;
+        }
+      | undefined;
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      recordAuditLog(db, {
+        actorUserId: user?.id ?? null,
+        actorName: user?.name ?? email,
+        actorRole: user?.role ?? 'DESCONHECIDO',
+        action: 'AUTH_LOGIN_FAILED',
+        entityType: 'SESSION',
+        summary: `Tentativa de login inválida para ${email}.`,
+        ipAddress: getClientIp(req),
+      });
+      res.status(401).json({ error: 'E-mail ou senha inválidos.' });
+      return;
+    }
+
+    if (user.active !== 1) {
+      recordAuditLog(db, {
+        actorUserId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        action: 'AUTH_LOGIN_BLOCKED_INACTIVE',
+        entityType: 'SESSION',
+        summary: `Tentativa de login em conta inativa: ${user.email}.`,
+        ipAddress: getClientIp(req),
+      });
+      res.status(403).json({ error: 'Usuário inativo. Contate o administrador (DONO).' });
+      return;
+    }
+
+    const allowedUnits = parseUnitsJson(user.units_json, user.role);
+    if (user.role === 'INSTRUTOR' && allowedUnits.length === 0) {
+      res.status(403).json({ error: 'Instrutor sem unidade liberada. Contate o administrador.' });
+      return;
+    }
+
+    const { rawToken } = createSession(db, user, req);
+    setSessionCookie(res, config, rawToken);
+
+    const idleTimeoutMinutes = getIdleTimeoutMinutes(db);
+    recordAuditLog(db, {
+      actorUserId: user.id,
+      actorName: user.name,
+      actorRole: user.role,
+      action: 'AUTH_LOGIN',
+      entityType: 'SESSION',
+      unit: user.role === 'DONO' ? 'ALL' : allowedUnits.join(','),
+      summary: `${user.name} (${user.role}) realizou login no sistema.`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        allowedUnits,
+        specialty: user.specialty,
+        idleTimeoutMinutes,
+      },
+    });
+  });
+
+  router.post('/logout', requireAuth, (req, res) => {
+    const actor = req.actor!;
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(actor.sessionId);
+    clearSessionCookie(res, config);
+
+    recordAuditLog(db, {
+      actorUserId: actor.userId,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: 'AUTH_LOGOUT',
+      entityType: 'SESSION',
+      entityId: actor.sessionId,
+      summary: `${actor.name} encerrou a sessão.`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ ok: true });
+  });
+
+  router.get('/me', requireAuth, (req, res) => {
+    const actor = req.actor!;
+    res.json({
+      user: {
+        id: actor.userId,
+        name: actor.name,
+        email: actor.email,
+        role: actor.role,
+        allowedUnits: actor.allowedUnits,
+        specialty: actor.specialty,
+        idleTimeoutMinutes: actor.idleTimeoutMinutes,
+        lastActivityAt: actor.lastActivityAt,
+      },
+      serverNow: Date.now(),
+    });
+  });
+
+  router.post('/change-password', requireAuth, (req, res) => {
+    const parsed = changePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+      return;
+    }
+
+    const actor = req.actor!;
+    const user = db
+      .prepare('SELECT id, password_hash, token_version FROM users WHERE id = ?')
+      .get(actor.userId) as { id: string; password_hash: string; token_version: number } | undefined;
+
+    if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
+      res.status(400).json({ error: 'Senha atual incorreta.' });
+      return;
+    }
+
+    const nextVersion = user.token_version + 1;
+    const now = new Date().toISOString();
+    db.prepare(
+      'UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?'
+    ).run(hashPassword(parsed.data.newPassword), nextVersion, now, actor.userId);
+
+    // Revoke old sessions and issue a fresh cookie for this session
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(actor.userId);
+    const { rawToken } = createSession(db, { id: actor.userId, token_version: nextVersion }, req);
+    setSessionCookie(res, config, rawToken);
+
+    recordAuditLog(db, {
+      actorUserId: actor.userId,
+      actorName: actor.name,
+      actorRole: actor.role,
+      action: 'PASSWORD_CHANGED',
+      entityType: 'USER',
+      entityId: actor.userId,
+      summary: `${actor.name} alterou a própria senha.`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ ok: true, message: 'Senha alterada com sucesso.' });
+  });
+
+  router.post('/forgot-password', (req, res) => {
+    const parsed = forgotPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'E-mail inválido.' });
+      return;
+    }
+
+    const user = db
+      .prepare('SELECT id, name, email, role, active FROM users WHERE email = ?')
+      .get(parsed.data.email) as
+      | { id: string; name: string; email: string; role: string; active: number }
+      | undefined;
+
+    if (user && user.active === 1) {
+      const code = generateResetCode();
+      const now = Date.now();
+      const expiresAt = now + 15 * 60 * 1000;
+      db.prepare(
+        `INSERT INTO password_reset_tokens (id, user_id, code_hash, requested_by, expires_at, created_at)
+         VALUES (?, ?, ?, 'SELF', ?, ?)`
+      ).run(crypto.randomUUID(), user.id, hashToken(code), expiresAt, new Date(now).toISOString());
+
+      // Local server log for environments without SMTP configured
+      console.info(`[FisioGestão][RESET DE SENHA] Usuário: ${user.email} | Código (15 min): ${code}`);
+
+      recordAuditLog(db, {
+        actorUserId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        action: 'PASSWORD_RESET_REQUESTED',
+        entityType: 'USER',
+        entityId: user.id,
+        summary: `Solicitação de redefinição de senha registrada para ${user.email}.`,
+        ipAddress: getClientIp(req),
+      });
+    }
+
+    // Uniform response to prevent user enumeration
+    res.json({
+      ok: true,
+      message:
+        'Se o e-mail estiver cadastrado e ativo, um código de redefinição (válido por 15 min) foi gerado. Solicite o código ao DONO no Painel Administrativo ou consulte o log local do servidor.',
+    });
+  });
+
+  router.post('/reset-password', (req, res) => {
+    const parsed = resetPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+      return;
+    }
+
+    const { email, code, newPassword } = parsed.data;
+    const user = db
+      .prepare('SELECT id, name, role, active, token_version FROM users WHERE email = ?')
+      .get(email) as
+      | { id: string; name: string; role: string; active: number; token_version: number }
+      | undefined;
+
+    if (!user || user.active !== 1) {
+      res.status(400).json({ error: 'Código inválido ou expirado.' });
+      return;
+    }
+
+    const codeHash = hashToken(code.trim().toUpperCase());
+    const now = Date.now();
+    const tokenRow = db
+      .prepare(
+        `SELECT id FROM password_reset_tokens
+         WHERE user_id = ? AND code_hash = ? AND used_at IS NULL AND expires_at >= ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(user.id, codeHash, now) as { id: string } | undefined;
+
+    if (!tokenRow) {
+      res.status(400).json({ error: 'Código inválido ou expirado.' });
+      return;
+    }
+
+    const nextVersion = user.token_version + 1;
+    const nowIso = new Date(now).toISOString();
+
+    db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?').run(now, tokenRow.id);
+    db.prepare(
+      'UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?'
+    ).run(hashPassword(newPassword), nextVersion, nowIso, user.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+
+    recordAuditLog(db, {
+      actorUserId: user.id,
+      actorName: user.name,
+      actorRole: user.role,
+      action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'USER',
+      entityId: user.id,
+      summary: `Senha redefinida com sucesso para ${user.name}.`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ ok: true, message: 'Senha redefinida com sucesso! Faça login com a nova senha.' });
+  });
+
+  return router;
+}

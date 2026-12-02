@@ -1,0 +1,14 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  # URL do backend Express hospedado separadamente (Render/Railway/Fly/VPS).
+  # Substitua pela URL real antes de publicar (ou defina VITE_API_URL no painel da Netlify).
+  VITE_API_URL = "https://SEU-BACKEND.onrender.com"
+
+# SPA fallback: rotas como /cadastro e /clientes-pendentes caem no index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
