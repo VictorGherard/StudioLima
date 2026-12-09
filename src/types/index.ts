@@ -39,6 +39,9 @@ export interface ClientSummary {
   phone: string;
   email: string;
   birthDate: string;
+  planName?: string;
+  monthlyFeeCents?: number;
+  billingDay?: number;
   hasHealthNotes: boolean;
   lgpdConsent: boolean;
   lgpdConsentDate: string;
@@ -154,6 +157,26 @@ export interface PaymentUnitSummary {
   pendingCents: number;
   refundedCents: number;
   totalCount: number;
+}
+
+export type MonthlyComputedStatus = 'PAGO' | 'PENDENTE' | 'ATRASADO' | 'SEM_LANCAMENTO';
+
+export interface MonthlyControlItem {
+  clientId: string;
+  clientName: string;
+  clientPhone: string;
+  unit: UnitCode;
+  planName: string;
+  monthlyFeeCents: number;
+  billingDay: number;
+  paymentId: string | null;
+  paymentStatus: PaymentStatus | null;
+  computedStatus: MonthlyComputedStatus;
+  amountCents: number;
+  method: PaymentMethod;
+  dueDate: string;
+  paidAt: string;
+  description: string;
 }
 
 export interface AuditLog {

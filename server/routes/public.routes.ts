@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import { getClientIp, HttpError } from '../security/auth.js';
@@ -52,7 +52,7 @@ function normalizeBirthDate(raw: string): string {
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
-export function createPublicRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createPublicRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
 
   // Throttle public self-registration per IP to mitigate spam (10 tries / 10 min).
@@ -63,7 +63,7 @@ export function createPublicRouter(db: DatabaseSync, config: AppConfig): Router 
   });
 
   // Public self-registration (no authentication required)
-  router.post('/register', registerRateLimiter, (req, res, next) => {
+  router.post('/register', registerRateLimiter, async (req, res, next) => {
     try {
       const parsed = registerSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -81,28 +81,29 @@ export function createPublicRouter(db: DatabaseSync, config: AppConfig): Router 
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
 
-      db.prepare(
+      await pool.query(
         `INSERT INTO clients (
           id, unit, name, cpf_encrypted, cpf_masked, phone, email, birth_date,
           health_notes_encrypted, lgpd_consent, lgpd_consent_date, lgpd_anonymized,
           active, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, NULL, ?, ?)`
-      ).run(
-        id,
-        data.unit,
-        data.name,
-        encryptSensitive(data.cpf, config.dataKey),
-        maskCpf(data.cpf),
-        data.phone,
-        data.email,
-        normalizedBirthDate,
-        encryptSensitive(data.healthNotes, config.dataKey),
-        now.slice(0, 10),
-        now,
-        now
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, false, false, NULL, $11, $12)`,
+        [
+          id,
+          data.unit,
+          data.name,
+          encryptSensitive(data.cpf, config.dataKey),
+          maskCpf(data.cpf),
+          data.phone,
+          data.email,
+          normalizedBirthDate,
+          encryptSensitive(data.healthNotes, config.dataKey),
+          now.slice(0, 10),
+          now,
+          now,
+        ]
       );
 
-      recordAuditLog(db, {
+      await recordAuditLog(pool, {
         actorUserId: null,
         actorName: 'Auto-cadastro (Público)',
         actorRole: 'PACIENTE',

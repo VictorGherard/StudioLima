@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import {
@@ -14,7 +14,7 @@ import {
 } from '../security/auth.js';
 import { generateResetCode, hashPassword, hashToken, verifyPassword } from '../security/crypto.js';
 import { recordAuditLog } from '../security/audit.js';
-import { getIdleTimeoutMinutes } from '../db/database.js';
+import { getIdleTimeoutMinutes } from '../db/pg-init.js';
 import { createRateLimiter } from '../security/rate-limit.js';
 
 const loginSchema = z.object({
@@ -37,9 +37,9 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8, 'A nova senha deve ter pelo menos 8 caracteres.'),
 });
 
-export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createAuthRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
-  const requireAuth = authenticateMiddleware(db, config);
+  const requireAuth = authenticateMiddleware(pool, config);
 
   // Throttle login attempts per IP+email to mitigate brute force (20 tries / 10 min).
   const loginRateLimiter = createRateLimiter({
@@ -53,7 +53,7 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     },
   });
 
-  router.post('/login', loginRateLimiter, (req, res) => {
+  router.post('/login', loginRateLimiter, async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
@@ -61,12 +61,12 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const { email, password } = parsed.data;
-    const user = db
-      .prepare(
-        `SELECT id, name, email, password_hash, role, units_json, specialty, active, token_version
-         FROM users WHERE email = ?`
-      )
-      .get(email) as
+    const userResult = await pool.query(
+      `SELECT id, name, email, password_hash, role, units_json, specialty, active, token_version
+       FROM users WHERE email = $1`,
+      [email]
+    );
+    const user = userResult.rows[0] as
       | {
           id: string;
           name: string;
@@ -75,13 +75,13 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
           role: UserRole;
           units_json: string;
           specialty: string;
-          active: number;
+          active: boolean;
           token_version: number;
         }
       | undefined;
 
     if (!user || !verifyPassword(password, user.password_hash)) {
-      recordAuditLog(db, {
+      recordAuditLog(pool, {
         actorUserId: user?.id ?? null,
         actorName: user?.name ?? email,
         actorRole: user?.role ?? 'DESCONHECIDO',
@@ -94,8 +94,8 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
-    if (user.active !== 1) {
-      recordAuditLog(db, {
+    if (!user.active) {
+      recordAuditLog(pool, {
         actorUserId: user.id,
         actorName: user.name,
         actorRole: user.role,
@@ -114,11 +114,11 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
-    const { rawToken } = createSession(db, user, req);
+    const { rawToken } = await createSession(pool, user, req);
     setSessionCookie(res, config, rawToken);
 
-    const idleTimeoutMinutes = getIdleTimeoutMinutes(db);
-    recordAuditLog(db, {
+    const idleTimeoutMinutes = await getIdleTimeoutMinutes();
+    recordAuditLog(pool, {
       actorUserId: user.id,
       actorName: user.name,
       actorRole: user.role,
@@ -142,12 +142,12 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     });
   });
 
-  router.post('/logout', requireAuth, (req, res) => {
+  router.post('/logout', requireAuth, async (req, res) => {
     const actor = req.actor!;
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(actor.sessionId);
+    await pool.query('DELETE FROM sessions WHERE id = $1', [actor.sessionId]);
     clearSessionCookie(res, config);
 
-    recordAuditLog(db, {
+    recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -161,7 +161,7 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     res.json({ ok: true });
   });
 
-  router.get('/me', requireAuth, (req, res) => {
+  router.get('/me', requireAuth, async (req, res) => {
     const actor = req.actor!;
     res.json({
       user: {
@@ -178,7 +178,7 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     });
   });
 
-  router.post('/change-password', requireAuth, (req, res) => {
+  router.post('/change-password', requireAuth, async (req, res) => {
     const parsed = changePasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
@@ -186,9 +186,11 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const actor = req.actor!;
-    const user = db
-      .prepare('SELECT id, password_hash, token_version FROM users WHERE id = ?')
-      .get(actor.userId) as { id: string; password_hash: string; token_version: number } | undefined;
+    const userResult = await pool.query(
+      'SELECT id, password_hash, token_version FROM users WHERE id = $1',
+      [actor.userId]
+    );
+    const user = userResult.rows[0] as { id: string; password_hash: string; token_version: number } | undefined;
 
     if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
       res.status(400).json({ error: 'Senha atual incorreta.' });
@@ -197,16 +199,17 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const nextVersion = user.token_version + 1;
     const now = new Date().toISOString();
-    db.prepare(
-      'UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?'
-    ).run(hashPassword(parsed.data.newPassword), nextVersion, now, actor.userId);
+    await pool.query(
+      'UPDATE users SET password_hash = $1, token_version = $2, updated_at = $3 WHERE id = $4',
+      [hashPassword(parsed.data.newPassword), nextVersion, now, actor.userId]
+    );
 
     // Revoke old sessions and issue a fresh cookie for this session
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(actor.userId);
-    const { rawToken } = createSession(db, { id: actor.userId, token_version: nextVersion }, req);
+    await pool.query('DELETE FROM sessions WHERE user_id = $1', [actor.userId]);
+    const { rawToken } = await createSession(pool, { id: actor.userId, token_version: nextVersion }, req);
     setSessionCookie(res, config, rawToken);
 
-    recordAuditLog(db, {
+    recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -220,32 +223,35 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     res.json({ ok: true, message: 'Senha alterada com sucesso.' });
   });
 
-  router.post('/forgot-password', (req, res) => {
+  router.post('/forgot-password', async (req, res) => {
     const parsed = forgotPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'E-mail inválido.' });
       return;
     }
 
-    const user = db
-      .prepare('SELECT id, name, email, role, active FROM users WHERE email = ?')
-      .get(parsed.data.email) as
-      | { id: string; name: string; email: string; role: string; active: number }
+    const userResult = await pool.query(
+      'SELECT id, name, email, role, active FROM users WHERE email = $1',
+      [parsed.data.email]
+    );
+    const user = userResult.rows[0] as
+      | { id: string; name: string; email: string; role: string; active: boolean }
       | undefined;
 
-    if (user && user.active === 1) {
+    if (user && user.active) {
       const code = generateResetCode();
       const now = Date.now();
       const expiresAt = now + 15 * 60 * 1000;
-      db.prepare(
+      await pool.query(
         `INSERT INTO password_reset_tokens (id, user_id, code_hash, requested_by, expires_at, created_at)
-         VALUES (?, ?, ?, 'SELF', ?, ?)`
-      ).run(crypto.randomUUID(), user.id, hashToken(code), expiresAt, new Date(now).toISOString());
+         VALUES ($1, $2, $3, 'SELF', $4, $5)`,
+      [crypto.randomUUID(), user.id, hashToken(code), expiresAt, new Date(now).toISOString()]
+      );
 
       // Local server log for environments without SMTP configured
       console.info(`[FisioGestão][RESET DE SENHA] Usuário: ${user.email} | Código (15 min): ${code}`);
 
-      recordAuditLog(db, {
+      recordAuditLog(pool, {
         actorUserId: user.id,
         actorName: user.name,
         actorRole: user.role,
@@ -265,7 +271,7 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     });
   });
 
-  router.post('/reset-password', (req, res) => {
+  router.post('/reset-password', async (req, res) => {
     const parsed = resetPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
@@ -273,26 +279,28 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const { email, code, newPassword } = parsed.data;
-    const user = db
-      .prepare('SELECT id, name, role, active, token_version FROM users WHERE email = ?')
-      .get(email) as
-      | { id: string; name: string; role: string; active: number; token_version: number }
+    const userResult = await pool.query(
+      'SELECT id, name, role, active, token_version FROM users WHERE email = $1',
+      [email]
+    );
+    const user = userResult.rows[0] as
+      | { id: string; name: string; role: string; active: boolean; token_version: number }
       | undefined;
 
-    if (!user || user.active !== 1) {
+    if (!user || !user.active) {
       res.status(400).json({ error: 'Código inválido ou expirado.' });
       return;
     }
 
     const codeHash = hashToken(code.trim().toUpperCase());
     const now = Date.now();
-    const tokenRow = db
-      .prepare(
-        `SELECT id FROM password_reset_tokens
-         WHERE user_id = ? AND code_hash = ? AND used_at IS NULL AND expires_at >= ?
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(user.id, codeHash, now) as { id: string } | undefined;
+    const tokenResult = await pool.query(
+      `SELECT id FROM password_reset_tokens
+       WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL AND expires_at >= $3
+       ORDER BY created_at DESC LIMIT 1`,
+      [user.id, codeHash, now]
+    );
+    const tokenRow = tokenResult.rows[0] as { id: string } | undefined;
 
     if (!tokenRow) {
       res.status(400).json({ error: 'Código inválido ou expirado.' });
@@ -302,13 +310,14 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig): Router {
     const nextVersion = user.token_version + 1;
     const nowIso = new Date(now).toISOString();
 
-    db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?').run(now, tokenRow.id);
-    db.prepare(
-      'UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?'
-    ).run(hashPassword(newPassword), nextVersion, nowIso, user.id);
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    await pool.query('UPDATE password_reset_tokens SET used_at = $1 WHERE id = $2', [now, tokenRow.id]);
+    await pool.query(
+      'UPDATE users SET password_hash = $1, token_version = $2, updated_at = $3 WHERE id = $4',
+      [hashPassword(newPassword), nextVersion, nowIso, user.id]
+    );
+    await pool.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
 
-    recordAuditLog(db, {
+    recordAuditLog(pool, {
       actorUserId: user.id,
       actorName: user.name,
       actorRole: user.role,

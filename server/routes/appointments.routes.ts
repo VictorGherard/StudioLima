@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { AppConfig, UnitCode } from '../config.js';
 import {
@@ -124,25 +124,24 @@ const updateAppointmentSchema = z.object({
   attendanceNote: z.string().trim().max(500).optional(),
 });
 
-export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createAppointmentsRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
-  router.use(authenticateMiddleware(db, config));
+  router.use(authenticateMiddleware(pool, config));
 
   // Unit-scoped list of active professionals for scheduling dropdowns (safe fields only)
-  router.get('/instructors', (req, res, next) => {
+  router.get('/instructors', async (req, res, next) => {
     try {
       const actor = req.actor!;
       const requestedUnit = typeof req.query.unit === 'string' ? req.query.unit : undefined;
       const units = resolveQueryUnits(actor, requestedUnit);
 
-      const rows = db
-        .prepare(
-          `SELECT id, name, role, units_json, specialty
-           FROM users
-           WHERE active = 1
-           ORDER BY name ASC`
-        )
-        .all() as Array<{
+      const rowsResult = await pool.query(
+        `SELECT id, name, role, units_json, specialty
+         FROM users
+         WHERE active = true
+         ORDER BY name ASC`
+      );
+      const rows = rowsResult.rows as Array<{
         id: string;
         name: string;
         role: UserRole;
@@ -165,7 +164,7 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
     }
   });
 
-  router.get('/', (req, res, next) => {
+  router.get('/', async (req, res, next) => {
     try {
       const actor = req.actor!;
       const requestedUnit = typeof req.query.unit === 'string' ? req.query.unit : undefined;
@@ -190,25 +189,26 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
       const params: Array<string> = [...unitParams];
 
       if (from) {
-        query += ' AND a.date >= ?';
         params.push(from);
+        query += ` AND a.date >= $${params.length}`;
       }
       if (to) {
-        query += ' AND a.date <= ?';
         params.push(to);
+        query += ` AND a.date <= $${params.length}`;
       }
       if (instructorId) {
-        query += ' AND a.instructor_id = ?';
         params.push(instructorId);
+        query += ` AND a.instructor_id = $${params.length}`;
       }
       if (status) {
-        query += ' AND a.status = ?';
         params.push(status);
+        query += ` AND a.status = $${params.length}`;
       }
 
       query += ' ORDER BY a.date ASC, a.start_time ASC';
 
-      const rows = db.prepare(query).all(...params) as Array<{
+      const rowsResult = await pool.query(query, params);
+      const rows = rowsResult.rows as Array<{
         id: string;
         unit: UnitCode;
         client_id: string;
@@ -252,7 +252,7 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
     }
   });
 
-  router.post('/', (req, res, next) => {
+  router.post('/', async (req, res, next) => {
     try {
       const parsed = createAppointmentSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -268,9 +268,11 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
         throw new HttpError(400, 'O horário de término deve ser maior que o de início.', 'INVALID_TIME_RANGE');
       }
 
-      const client = db
-        .prepare('SELECT id, unit, name FROM clients WHERE id = ?')
-        .get(data.clientId) as { id: string; unit: UnitCode; name: string } | undefined;
+      const clientResult = await pool.query(
+        'SELECT id, unit, name FROM clients WHERE id = $1',
+        [data.clientId]
+      );
+      const client = clientResult.rows[0] as { id: string; unit: UnitCode; name: string } | undefined;
 
       if (!client) {
         throw new HttpError(404, 'Cliente não encontrado.', 'CLIENT_NOT_FOUND');
@@ -286,12 +288,14 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
 
       let instructorId: string | null = data.instructorId || null;
       if (instructorId) {
-        const inst = db
-          .prepare('SELECT id, role, units_json, active FROM users WHERE id = ?')
-          .get(instructorId) as
-          | { id: string; role: UserRole; units_json: string; active: number }
+        const instResult = await pool.query(
+          'SELECT id, role, units_json, active FROM users WHERE id = $1',
+          [instructorId]
+        );
+        const inst = instResult.rows[0] as
+          | { id: string; role: UserRole; units_json: string; active: boolean }
           | undefined;
-        if (!inst || inst.active !== 1) {
+        if (!inst || !inst.active) {
           throw new HttpError(400, 'Instrutor inválido ou inativo.', 'INVALID_INSTRUCTOR');
         }
         const instUnits = parseUnitsJson(inst.units_json, inst.role);
@@ -310,42 +314,41 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
       const now = new Date().toISOString();
       const createdIds: string[] = [];
 
-      const insertStmt = db.prepare(
-        `INSERT INTO appointments (
-          id, unit, client_id, instructor_id, date, start_time, end_time,
-          modality, status, attendance_note, recurrence_group_id, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-
-      db.exec('BEGIN');
+      await pool.query('BEGIN');
       try {
         for (const apptDate of dates) {
           const id = crypto.randomUUID();
-          insertStmt.run(
-            id,
-            data.unit,
-            data.clientId,
-            instructorId,
-            apptDate,
-            data.startTime,
-            data.endTime,
-            data.modality,
-            data.status,
-            data.attendanceNote,
-            recurrenceGroupId,
-            actor.userId,
-            now,
-            now
+          await pool.query(
+            `INSERT INTO appointments (
+              id, unit, client_id, instructor_id, date, start_time, end_time,
+              modality, status, attendance_note, recurrence_group_id, created_by, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+            [
+              id,
+              data.unit,
+              data.clientId,
+              instructorId,
+              apptDate,
+              data.startTime,
+              data.endTime,
+              data.modality,
+              data.status,
+              data.attendanceNote,
+              recurrenceGroupId,
+              actor.userId,
+              now,
+              now,
+            ]
           );
           createdIds.push(id);
         }
-        db.exec('COMMIT');
+        await pool.query('COMMIT');
       } catch (insertErr) {
-        db.exec('ROLLBACK');
+        await pool.query('ROLLBACK');
         throw insertErr;
       }
 
-      recordAuditLog(db, {
+      await recordAuditLog(pool, {
         actorUserId: actor.userId,
         actorName: actor.name,
         actorRole: actor.role,
@@ -373,7 +376,7 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
     }
   });
 
-  router.patch('/:id', (req, res, next) => {
+  router.patch('/:id', async (req, res, next) => {
     try {
       const parsed = updateAppointmentSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -382,14 +385,14 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
       }
 
       const actor = req.actor!;
-      const existing = db
-        .prepare(
-          `SELECT a.*, c.name AS client_name
-           FROM appointments a
-           JOIN clients c ON c.id = a.client_id
-           WHERE a.id = ?`
-        )
-        .get(req.params.id) as
+      const existingResult = await pool.query(
+        `SELECT a.*, c.name AS client_name
+         FROM appointments a
+         JOIN clients c ON c.id = a.client_id
+         WHERE a.id = $1`,
+        [req.params.id]
+      );
+      const existing = existingResult.rows[0] as
         | {
             id: string;
             unit: UnitCode;
@@ -414,9 +417,11 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
       assertUnitAccess(actor, nextUnit);
 
       const nextClientId = parsed.data.clientId ?? existing.client_id;
-      const client = db
-        .prepare('SELECT id, unit, name FROM clients WHERE id = ?')
-        .get(nextClientId) as { id: string; unit: UnitCode; name: string } | undefined;
+      const clientResult = await pool.query(
+        'SELECT id, unit, name FROM clients WHERE id = $1',
+        [nextClientId]
+      );
+      const client = clientResult.rows[0] as { id: string; unit: UnitCode; name: string } | undefined;
 
       if (!client) {
         throw new HttpError(404, 'Cliente não encontrado.', 'CLIENT_NOT_FOUND');
@@ -440,24 +445,25 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
       const nextNote = parsed.data.attendanceNote ?? existing.attendance_note;
       const now = new Date().toISOString();
 
-      db.prepare(
+      await pool.query(
         `UPDATE appointments
-         SET unit = ?, client_id = ?, instructor_id = ?, date = ?, start_time = ?, end_time = ?,
-             modality = ?, status = ?, attendance_note = ?, updated_at = ?
-         WHERE id = ? AND unit = ?`
-      ).run(
-        nextUnit,
-        nextClientId,
-        nextInstructorId,
-        nextDate,
-        nextStart,
-        nextEnd,
-        nextModality,
-        nextStatus,
-        nextNote,
-        now,
-        existing.id,
-        existing.unit
+         SET unit = $1, client_id = $2, instructor_id = $3, date = $4, start_time = $5, end_time = $6,
+             modality = $7, status = $8, attendance_note = $9, updated_at = $10
+         WHERE id = $11 AND unit = $12`,
+        [
+          nextUnit,
+          nextClientId,
+          nextInstructorId,
+          nextDate,
+          nextStart,
+          nextEnd,
+          nextModality,
+          nextStatus,
+          nextNote,
+          now,
+          existing.id,
+          existing.unit,
+        ]
       );
 
       let action = 'APPOINTMENT_UPDATE';
@@ -472,7 +478,7 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
         action = 'APPOINTMENT_ATTENDANCE';
       }
 
-      recordAuditLog(db, {
+      await recordAuditLog(pool, {
         actorUserId: actor.userId,
         actorName: actor.name,
         actorRole: actor.role,
@@ -491,17 +497,17 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
   });
 
   // Strictly DONO-only: permanently delete appointment
-  router.delete('/:id', requireRole('DONO'), (req, res, next) => {
+  router.delete('/:id', requireRole('DONO'), async (req, res, next) => {
     try {
       const actor = req.actor!;
-      const existing = db
-        .prepare(
-          `SELECT a.id, a.unit, a.date, a.start_time, c.name AS client_name
-           FROM appointments a
-           JOIN clients c ON c.id = a.client_id
-           WHERE a.id = ?`
-        )
-        .get(req.params.id) as
+      const existingResult = await pool.query(
+        `SELECT a.id, a.unit, a.date, a.start_time, c.name AS client_name
+         FROM appointments a
+         JOIN clients c ON c.id = a.client_id
+         WHERE a.id = $1`,
+        [req.params.id]
+      );
+      const existing = existingResult.rows[0] as
         | { id: string; unit: UnitCode; date: string; start_time: string; client_name: string }
         | undefined;
 
@@ -509,9 +515,9 @@ export function createAppointmentsRouter(db: DatabaseSync, config: AppConfig): R
         throw new HttpError(404, 'Agendamento não encontrado.', 'NOT_FOUND');
       }
 
-      db.prepare('DELETE FROM appointments WHERE id = ?').run(existing.id);
+      await pool.query('DELETE FROM appointments WHERE id = $1', [existing.id]);
 
-      recordAuditLog(db, {
+      await recordAuditLog(pool, {
         actorUserId: actor.userId,
         actorName: actor.name,
         actorRole: actor.role,

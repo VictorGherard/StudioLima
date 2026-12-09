@@ -1,14 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  CheckCircle2,
+  Download,
   Edit3,
   Eye,
   FileText,
   Lock,
   Search,
   Trash2,
+  Upload,
   UserPlus,
 } from 'lucide-react';
-import { apiFetch, formatCurrencyBRL, formatDateBR, formatDateTimeBR } from '../api/client';
+import {
+  apiFetch,
+  apiFetchText,
+  formatCurrencyBRL,
+  formatDateBR,
+  formatDateTimeBR,
+} from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { Modal } from '../components/Modal';
 import { UnitBadge } from '../components/StatusBadge';
@@ -103,6 +112,9 @@ export function ClientsPage() {
   const [formPhone, setFormPhone] = useState('');
   const [formEmail, setFormEmail] = useState('');
   const [formBirthDate, setFormBirthDate] = useState('');
+  const [formPlanName, setFormPlanName] = useState('');
+  const [formMonthlyFeeReais, setFormMonthlyFeeReais] = useState('');
+  const [formBillingDay, setFormBillingDay] = useState('10');
   const [formHealthNotes, setFormHealthNotes] = useState('');
   const [formLgpdConsent, setFormLgpdConsent] = useState(true);
   const [formActive, setFormActive] = useState(true);
@@ -118,6 +130,18 @@ export function ClientsPage() {
   const [healthRevealed, setHealthRevealed] = useState(false);
   const [newEvoNote, setNewEvoNote] = useState('');
   const [savingEvo, setSavingEvo] = useState(false);
+
+  // Bulk Export / Import modals (DONO-only)
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<'skip' | 'update'>('skip');
+  const [importFileName, setImportFileName] = useState('');
+  const [importContent, setImportContent] = useState('');
+  const [importFormat, setImportFormat] = useState<'json' | 'csv'>('json');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [bulkSuccess, setBulkSuccess] = useState('');
 
   const isOwner = user?.role === 'DONO';
   const availableUnits: UnitCode[] = isOwner
@@ -154,6 +178,9 @@ export function ClientsPage() {
     setFormPhone('');
     setFormEmail('');
     setFormBirthDate('');
+    setFormPlanName('Pilates 2x/semana');
+    setFormMonthlyFeeReais('');
+    setFormBillingDay('10');
     setFormHealthNotes('');
     setFormLgpdConsent(true);
     setFormActive(true);
@@ -173,6 +200,13 @@ export function ClientsPage() {
       setFormPhone(res.client.phone);
       setFormEmail(res.client.email);
       setFormBirthDate(isoToBrDate(res.client.birthDate));
+      setFormPlanName(res.client.planName ?? '');
+      setFormMonthlyFeeReais(
+        res.client.monthlyFeeCents && res.client.monthlyFeeCents > 0
+          ? (res.client.monthlyFeeCents / 100).toFixed(2)
+          : ''
+      );
+      setFormBillingDay(String(res.client.billingDay ?? 10));
       setFormHealthNotes(res.client.healthNotes);
       setFormLgpdConsent(res.client.lgpdConsent);
       setFormActive(res.client.active);
@@ -215,6 +249,13 @@ export function ClientsPage() {
 
     setSaving(true);
     try {
+      const feeReaisNum = Number(formMonthlyFeeReais.replace(',', '.'));
+      const monthlyFeeCents =
+        formMonthlyFeeReais.trim() && Number.isFinite(feeReaisNum) && feeReaisNum >= 0
+          ? Math.round(feeReaisNum * 100)
+          : 0;
+      const billingDay = Math.min(31, Math.max(1, Number(formBillingDay) || 10));
+
       const payload = {
         unit: formUnit,
         name: formName,
@@ -222,6 +263,9 @@ export function ClientsPage() {
         phone: formPhone,
         email: formEmail,
         birthDate: isoBirthDate,
+        planName: formPlanName,
+        monthlyFeeCents,
+        billingDay,
         healthNotes: formHealthNotes,
         lgpdConsent: formLgpdConsent,
         active: formActive,
@@ -279,6 +323,91 @@ export function ClientsPage() {
     }
   };
 
+  const handleBulkExport = async (format: 'json' | 'csv') => {
+    setExporting(true);
+    setError('');
+    setBulkSuccess('');
+    try {
+      const qs = new URLSearchParams({ format });
+      if (selectedUnit !== 'ALL') qs.set('unit', selectedUnit);
+      const dateTag = new Date().toISOString().slice(0, 10);
+
+      if (format === 'csv') {
+        const csv = await apiFetchText(`/api/clients/export?${qs.toString()}`);
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `clientes-studio-lima-${dateTag}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setBulkSuccess('Planilha CSV de clientes exportada com sucesso!');
+      } else {
+        const json = await apiFetch<{ count: number }>(`/api/clients/export?${qs.toString()}`);
+        const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `clientes-studio-lima-${dateTag}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setBulkSuccess(`Backup JSON (${json.count} cliente(s)) exportado com sucesso!`);
+      }
+      setExportOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao exportar clientes.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleImportFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError('');
+    setImportFileName(file.name);
+    setImportFormat(file.name.toLowerCase().endsWith('.csv') ? 'csv' : 'json');
+    const text = await file.text();
+    setImportContent(text);
+  };
+
+  const handleBulkImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importContent.trim()) {
+      setImportError('Selecione um arquivo .json ou .csv para importar.');
+      return;
+    }
+    setImporting(true);
+    setImportError('');
+    setBulkSuccess('');
+    try {
+      const res = await apiFetch<{
+        importedCount: number;
+        updatedCount: number;
+        skippedCount: number;
+        duplicatesInFile: number;
+      }>('/api/clients/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          format: importFormat,
+          content: importContent,
+          mode: importMode,
+        }),
+      });
+      setImportOpen(false);
+      setImportFileName('');
+      setImportContent('');
+      setBulkSuccess(
+        `Importação concluída: ${res.importedCount} novo(s), ${res.updatedCount} atualizado(s), ${res.skippedCount} já existente(s) ignorado(s).`
+      );
+      await loadClients();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Erro ao importar clientes.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const todayIso = new Date().toISOString().slice(0, 10);
   const pendingPayments = detailPayments.filter((p) => p.status === 'PENDENTE');
   const overduePayments = pendingPayments.filter((p) => p.dueDate < todayIso);
@@ -300,19 +429,53 @@ export function ClientsPage() {
             Dados clínicos e CPF criptografados em repouso. Acesso restrito às unidades autorizadas.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 rounded-xl bg-[#C89F4D] px-4 py-2.5 text-sm font-semibold text-[#141312] font-semibold hover:bg-[#B48C3B] shadow-xs"
-        >
-          <UserPlus className="h-4 w-4" />
-          Novo Cliente
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isOwner && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportError('');
+                  setImportFileName('');
+                  setImportContent('');
+                  setImportOpen(true);
+                }}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#DFC996] bg-white px-3.5 py-2.5 text-sm font-semibold text-[#8C661F] hover:bg-[#FAF5E8]"
+              >
+                <Upload className="h-4 w-4" />
+                Importar Clientes
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportOpen(true)}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#DFC996] bg-[#FAF5E8] px-3.5 py-2.5 text-sm font-semibold text-[#8C661F] hover:bg-[#F3E7C8]"
+              >
+                <Download className="h-4 w-4" />
+                Exportar Clientes
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#C89F4D] px-4 py-2.5 text-sm font-semibold text-[#141312] hover:bg-[#B48C3B] shadow-xs"
+          >
+            <UserPlus className="h-4 w-4" />
+            Novo Cliente
+          </button>
+        </div>
       </div>
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-sm text-rose-800">
           {error}
+        </div>
+      )}
+
+      {bulkSuccess && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span>{bulkSuccess}</span>
         </div>
       )}
 
@@ -531,6 +694,48 @@ export function ClientsPage() {
               onChange={(e) => setFormEmail(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-xl border border-[#DFC996] bg-[#FAF5E8]/60 p-3">
+            <div>
+              <label className="block text-xs font-semibold text-[#3B2C0F] mb-1">
+                Plano Mensal
+              </label>
+              <input
+                type="text"
+                value={formPlanName}
+                onChange={(e) => setFormPlanName(e.target.value)}
+                placeholder="Ex: Pilates 2x/semana"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#3B2C0F] mb-1">
+                Mensalidade (R$)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={formMonthlyFeeReais}
+                onChange={(e) => setFormMonthlyFeeReais(e.target.value)}
+                placeholder="0,00"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#3B2C0F] mb-1">
+                Dia Vencimento
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={31}
+                value={formBillingDay}
+                onChange={(e) => setFormBillingDay(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+              />
+            </div>
           </div>
 
           <div>
@@ -781,6 +986,117 @@ export function ClientsPage() {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Export Clients Modal (DONO-only) */}
+      <Modal
+        open={exportOpen}
+        title="Exportar Base de Clientes"
+        onClose={() => setExportOpen(false)}
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Exporte todos os clientes da seleção atual (
+            <strong>
+              {selectedUnit === 'ALL' ? 'Todas as unidades' : UNIT_LABELS[selectedUnit]}
+            </strong>
+            ) para subir no Railway ou guardar como backup.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void handleBulkExport('json')}
+              className="rounded-xl border border-[#C89F4D] bg-[#FAF5E8] p-4 text-left hover:bg-[#F3E7C8] transition-colors"
+            >
+              <p className="text-sm font-bold text-[#3B2C0F]">Backup Completo (.JSON)</p>
+              <p className="mt-1 text-xs text-[#8C661F]">
+                Recomendado para migrar ao Railway. Inclui planos mensais, dados clínicos e evoluções.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void handleBulkExport('csv')}
+              className="rounded-xl border border-slate-300 bg-white p-4 text-left hover:bg-slate-50 transition-colors"
+            >
+              <p className="text-sm font-bold text-slate-900">Planilha Excel (.CSV)</p>
+              <p className="mt-1 text-xs text-slate-600">
+                Compatível com Excel e reimportação de clientes em tabela.
+              </p>
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Import Clients Modal (DONO-only) */}
+      <Modal
+        open={importOpen}
+        title="Importar Base de Clientes"
+        onClose={() => setImportOpen(false)}
+      >
+        <form onSubmit={handleBulkImport} className="space-y-4">
+          {importError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+              {importError}
+            </div>
+          )}
+
+          <p className="text-xs text-slate-600">
+            Envie o arquivo <strong>.json</strong> exportado ou uma planilha <strong>.csv</strong>{' '}
+            (separada por ponto e vírgula). Todos os CPFs e dados clínicos serão criptografados automaticamente no servidor.
+          </p>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Selecionar arquivo (.json ou .csv)
+            </label>
+            <input
+              type="file"
+              accept=".json,.csv,application/json,text/csv"
+              onChange={(e) => void handleImportFileSelect(e)}
+              className="w-full rounded-xl border border-slate-300 bg-slate-50 p-2 text-sm"
+            />
+            {importFileName && (
+              <p className="mt-1 text-xs text-emerald-700 font-medium">
+                Arquivo carregado: {importFileName} ({importFormat.toUpperCase()})
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Se o cliente já existir na mesma unidade:
+            </label>
+            <select
+              value={importMode}
+              onChange={(e) => setImportMode(e.target.value as 'skip' | 'update')}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="skip">Ignorar clientes já cadastrados (Recomendado)</option>
+              <option value="update">Atualizar dados dos clientes existentes</option>
+            </select>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={importing || !importContent}
+              className="rounded-lg bg-[#C89F4D] px-4 py-2 text-sm font-semibold text-[#141312] hover:bg-[#B48C3B] disabled:opacity-50"
+            >
+              {importing ? 'Importando...' : 'Importar Agora'}
+            </button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

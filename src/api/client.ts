@@ -43,6 +43,22 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   return data as T;
 }
 
+export async function apiFetchText(url: string): Promise<string> {
+  const res = await fetch(`${API_BASE}${url}`, {
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const code = typeof data.code === 'string' ? data.code : 'ERROR';
+    const message = typeof data.error === 'string' ? data.error : `Erro HTTP ${res.status}`;
+    if (res.status === 401 && onSessionExpiredHandler) {
+      onSessionExpiredHandler(code === 'SESSION_IDLE_EXPIRED' ? 'inactivity' : 'expired');
+    }
+    throw new ApiError(res.status, message, code);
+  }
+  return res.text();
+}
+
 export function formatCurrencyBRL(cents: number): string {
   return (cents / 100).toLocaleString('pt-BR', {
     style: 'currency',

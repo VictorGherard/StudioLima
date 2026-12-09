@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
-import { getIdleTimeoutMinutes } from '../db/database.js';
+import { getIdleTimeoutMinutes } from '../db/pg-init.js';
 import { generateOpaqueToken, hashToken } from './crypto.js';
 import { recordAuditLog } from './audit.js';
 
@@ -60,31 +60,32 @@ export function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || '';
 }
 
-export function createSession(
-  db: DatabaseSync,
+export async function createSession(
+  pool: Pool,
   user: { id: string; token_version: number },
   req: Request
-): { rawToken: string; expiresAt: number } {
+): Promise<{ rawToken: string; expiresAt: number }> {
   const rawToken = generateOpaqueToken(32);
   const tokenHash = hashToken(rawToken);
   const nowMs = Date.now();
   const expiresAt = nowMs + 12 * 60 * 60 * 1000; // 12h absolute max
   const id = crypto.randomUUID();
 
-  db.prepare(
+  await pool.query(
     `INSERT INTO sessions (
       id, token_hash, user_id, token_version, last_activity_at, expires_at, ip_address, user_agent, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    tokenHash,
-    user.id,
-    user.token_version,
-    nowMs,
-    expiresAt,
-    getClientIp(req),
-    String(req.headers['user-agent'] ?? '').slice(0, 255),
-    new Date(nowMs).toISOString()
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      id,
+      tokenHash,
+      user.id,
+      user.token_version,
+      nowMs,
+      expiresAt,
+      getClientIp(req),
+      String(req.headers['user-agent'] ?? '').slice(0, 255),
+      new Date(nowMs).toISOString()
+    ]
   );
 
   return { rawToken, expiresAt };
@@ -109,8 +110,8 @@ export function clearSessionCookie(res: Response, config: AppConfig): void {
   });
 }
 
-export function authenticateMiddleware(db: DatabaseSync, config: AppConfig) {
-  return (req: Request, res: Response, next: NextFunction): void => {
+export function authenticateMiddleware(pool: Pool, config: AppConfig) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const rawToken = req.cookies?.[config.cookieName];
     if (!rawToken || typeof rawToken !== 'string') {
       res.status(401).json({ error: 'Sessão não autenticada.', code: 'UNAUTHENTICATED' });
@@ -118,26 +119,26 @@ export function authenticateMiddleware(db: DatabaseSync, config: AppConfig) {
     }
 
     const tokenHash = hashToken(rawToken);
-    const row = db
-      .prepare(
-        `SELECT
-          s.id AS session_id,
-          s.token_version AS session_token_version,
-          s.last_activity_at,
-          s.expires_at,
-          u.id AS user_id,
-          u.name,
-          u.email,
-          u.role,
-          u.units_json,
-          u.specialty,
-          u.active,
-          u.token_version AS user_token_version
-        FROM sessions s
-        JOIN users u ON u.id = s.user_id
-        WHERE s.token_hash = ?`
-      )
-      .get(tokenHash) as
+    const result = await pool.query(
+      `SELECT
+        s.id AS session_id,
+        s.token_version AS session_token_version,
+        s.last_activity_at,
+        s.expires_at,
+        u.id AS user_id,
+        u.name,
+        u.email,
+        u.role,
+        u.units_json,
+        u.specialty,
+        u.active,
+        u.token_version AS user_token_version
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = $1`,
+      [tokenHash]
+    );
+    const row = result.rows[0] as
       | {
           session_id: string;
           session_token_version: number;
@@ -149,7 +150,7 @@ export function authenticateMiddleware(db: DatabaseSync, config: AppConfig) {
           role: UserRole;
           units_json: string;
           specialty: string;
-          active: number;
+          active: boolean;
           user_token_version: number;
         }
       | undefined;
@@ -160,28 +161,28 @@ export function authenticateMiddleware(db: DatabaseSync, config: AppConfig) {
       return;
     }
 
-    if (row.active !== 1 || row.session_token_version !== row.user_token_version) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
+    if (!row.active || row.session_token_version !== row.user_token_version) {
+      await pool.query('DELETE FROM sessions WHERE id = $1', [row.session_id]);
       clearSessionCookie(res, config);
       res.status(401).json({ error: 'Usuário inativo ou sessão revogada.', code: 'SESSION_REVOKED' });
       return;
     }
 
     const nowMs = Date.now();
-    const idleMinutes = getIdleTimeoutMinutes(db);
+    const idleMinutes = await getIdleTimeoutMinutes();
     const idleTimeoutMs = idleMinutes * 60 * 1000;
 
     if (nowMs > row.expires_at) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
+      await pool.query('DELETE FROM sessions WHERE id = $1', [row.session_id]);
       clearSessionCookie(res, config);
       res.status(401).json({ error: 'Sessão expirada.', code: 'SESSION_EXPIRED' });
       return;
     }
 
     if (nowMs - row.last_activity_at > idleTimeoutMs) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
+      await pool.query('DELETE FROM sessions WHERE id = $1', [row.session_id]);
       clearSessionCookie(res, config);
-      recordAuditLog(db, {
+      recordAuditLog(pool, {
         actorUserId: row.user_id,
         actorName: row.name,
         actorRole: row.role,
@@ -207,10 +208,9 @@ export function authenticateMiddleware(db: DatabaseSync, config: AppConfig) {
       return;
     }
 
-    // Refresh activity timestamp unless it is a passive status poll if ever needed;
-    // standard API calls refresh sliding idle window.
+    // Refresh activity timestamp unless it is a passive status poll
     if (req.headers['x-idle-check'] !== '1') {
-      db.prepare('UPDATE sessions SET last_activity_at = ? WHERE id = ?').run(nowMs, row.session_id);
+      await pool.query('UPDATE sessions SET last_activity_at = $1 WHERE id = $2', [nowMs, row.session_id]);
     }
 
     req.actor = {
@@ -273,8 +273,8 @@ export function resolveQueryUnits(actor: AuthenticatedActor, requestedUnit?: str
 
 export function buildUnitInClause(units: UnitCode[]): { sql: string; params: string[] } {
   if (units.length === 0) {
-    return { sql: '(NULL)', params: [] };
+    return { sql: '($1)', params: ['NULL'] };
   }
-  const placeholders = units.map(() => '?').join(', ');
+  const placeholders = units.map((_, i) => `$${i + 1}`).join(', ');
   return { sql: `(${placeholders})`, params: [...units] };
 }

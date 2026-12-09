@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 
 export interface AuditEntryInput {
   actorUserId?: string | null;
@@ -14,26 +14,27 @@ export interface AuditEntryInput {
   ipAddress?: string;
 }
 
-export function recordAuditLog(db: DatabaseSync, entry: AuditEntryInput): void {
+export async function recordAuditLog(pool: Pool, entry: AuditEntryInput): Promise<void> {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  db.prepare(
+  await pool.query(
     `INSERT INTO audit_logs (
       id, actor_user_id, actor_name, actor_role, action,
       entity_type, entity_id, unit, summary, details_json, ip_address, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    entry.actorUserId ?? null,
-    entry.actorName,
-    entry.actorRole,
-    entry.action,
-    entry.entityType,
-    entry.entityId ?? '',
-    entry.unit ?? '',
-    entry.summary,
-    JSON.stringify(entry.details ?? {}),
-    entry.ipAddress ?? '',
-    createdAt
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [
+      id,
+      entry.actorUserId ?? null,
+      entry.actorName,
+      entry.actorRole,
+      entry.action,
+      entry.entityType,
+      entry.entityId ?? '',
+      entry.unit ?? '',
+      entry.summary,
+      JSON.stringify(entry.details ?? {}),
+      entry.ipAddress ?? '',
+      createdAt
+    ]
   );
 }

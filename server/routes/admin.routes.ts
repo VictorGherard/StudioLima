@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { z } from 'zod';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
 import {
@@ -11,11 +11,11 @@ import {
 } from '../security/auth.js';
 import { recordAuditLog } from '../security/audit.js';
 
-export function createDashboardRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createDashboardRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
-  router.use(authenticateMiddleware(db, config), requireRole('DONO'));
+  router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
-  router.get('/', (req, res, next) => {
+  router.get('/', async (req, res, next) => {
     try {
       const actor = req.actor!;
       const requestedUnit = typeof req.query.unit === 'string' ? req.query.unit : 'ALL';
@@ -23,36 +23,40 @@ export function createDashboardRouter(db: DatabaseSync, config: AppConfig): Rout
       const { sql: inSql, params: unitParams } = buildUnitInClause(units);
       const today = new Date().toISOString().slice(0, 10);
 
-      const clientStats = db
-        .prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS active_count FROM clients WHERE unit IN ${inSql}`)
-        .get(...unitParams) as { total: number; active_count: number | null };
+      const clientStatsResult = await pool.query(
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN active = true THEN 1 ELSE 0 END) AS active_count FROM clients WHERE unit IN ${inSql}`,
+        unitParams
+      );
+      const clientStats = clientStatsResult.rows[0] as { total: number; active_count: number | null };
 
-      const apptToday = db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN status = 'PRESENTE' THEN 1 ELSE 0 END) AS present_count
-           FROM appointments WHERE unit IN ${inSql} AND date = ?`
-        )
-        .get(...unitParams, today) as { total: number; present_count: number | null };
+      const apptTodayResult = await pool.query(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN status = 'PRESENTE' THEN 1 ELSE 0 END) AS present_count
+         FROM appointments WHERE unit IN ${inSql} AND date = $${unitParams.length + 1}`,
+        [...unitParams, today]
+      );
+      const apptToday = apptTodayResult.rows[0] as { total: number; present_count: number | null };
 
-      const apptAll = db
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN status = 'PRESENTE' THEN 1 ELSE 0 END) AS present_count,
-                  SUM(CASE WHEN status = 'FALTA' THEN 1 ELSE 0 END) AS absent_count,
-                  SUM(CASE WHEN status = 'CANCELADO' THEN 1 ELSE 0 END) AS cancelled_count
-           FROM appointments WHERE unit IN ${inSql}`
-        )
-        .get(...unitParams) as {
+      const apptAllResult = await pool.query(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN status = 'PRESENTE' THEN 1 ELSE 0 END) AS present_count,
+                SUM(CASE WHEN status = 'FALTA' THEN 1 ELSE 0 END) AS absent_count,
+                SUM(CASE WHEN status = 'CANCELADO' THEN 1 ELSE 0 END) AS cancelled_count
+         FROM appointments WHERE unit IN ${inSql}`,
+        unitParams
+      );
+      const apptAll = apptAllResult.rows[0] as {
         total: number;
         present_count: number | null;
         absent_count: number | null;
         cancelled_count: number | null;
       };
 
-      const paymentRows = db
-        .prepare(`SELECT unit, amount_cents, status FROM payments WHERE unit IN ${inSql}`)
-        .all(...unitParams) as Array<{ unit: UnitCode; amount_cents: number; status: string }>;
+      const paymentRowsResult = await pool.query(
+        `SELECT unit, amount_cents, status FROM payments WHERE unit IN ${inSql}`,
+        unitParams
+      );
+      const paymentRows = paymentRowsResult.rows as Array<{ unit: UnitCode; amount_cents: number; status: string }>;
 
       let paidCents = 0;
       let pendingCents = 0;
@@ -61,31 +65,32 @@ export function createDashboardRouter(db: DatabaseSync, config: AppConfig): Rout
         if (p.status === 'PENDENTE') pendingCents += p.amount_cents;
       }
 
-      const unitBreakdown = ALL_UNITS.map((u) => {
-        const cCount = (
-          db.prepare('SELECT COUNT(*) AS cnt FROM clients WHERE unit = ? AND active = 1').get(u) as {
-            cnt: number;
-          }
-        ).cnt;
-        const aCount = (
-          db.prepare('SELECT COUNT(*) AS cnt FROM appointments WHERE unit = ?').get(u) as {
-            cnt: number;
-          }
-        ).cnt;
-        const pSum = (
-          db
-            .prepare("SELECT COALESCE(SUM(amount_cents), 0) AS total FROM payments WHERE unit = ? AND status = 'PAGO'")
-            .get(u) as { total: number }
-        ).total;
-        return { unit: u, activeClients: cCount, appointments: aCount, paidCents: pSum };
-      });
+      const unitBreakdown = await Promise.all(
+        ALL_UNITS.map(async (u) => {
+          const cCountResult = await pool.query(
+            'SELECT COUNT(*) AS cnt FROM clients WHERE unit = $1 AND active = true',
+            [u]
+          );
+          const aCountResult = await pool.query(
+            'SELECT COUNT(*) AS cnt FROM appointments WHERE unit = $1',
+            [u]
+          );
+          const pSumResult = await pool.query(
+            "SELECT COALESCE(SUM(amount_cents), 0) AS total FROM payments WHERE unit = $1 AND status = 'PAGO'",
+            [u]
+          );
+          const cCount = cCountResult.rows[0] as { cnt: number };
+          const aCount = aCountResult.rows[0] as { cnt: number };
+          const pSum = pSumResult.rows[0] as { total: number };
+          return { unit: u, activeClients: cCount.cnt, appointments: aCount.cnt, paidCents: pSum.total };
+        })
+      );
 
-      const recentLogs = db
-        .prepare(
-          `SELECT id, actor_name, actor_role, action, entity_type, unit, summary, created_at
-           FROM audit_logs ORDER BY created_at DESC LIMIT 8`
-        )
-        .all();
+      const recentLogsResult = await pool.query(
+        `SELECT id, actor_name, actor_role, action, entity_type, unit, summary, created_at
+         FROM audit_logs ORDER BY created_at DESC LIMIT 8`
+      );
+      const recentLogs = recentLogsResult.rows;
 
       res.json({
         summary: {
@@ -111,11 +116,11 @@ export function createDashboardRouter(db: DatabaseSync, config: AppConfig): Rout
   return router;
 }
 
-export function createAuditRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createAuditRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
-  router.use(authenticateMiddleware(db, config), requireRole('DONO'));
+  router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
-  router.get('/', (req, res) => {
+  router.get('/', async (req, res) => {
     const unit = typeof req.query.unit === 'string' ? req.query.unit : '';
     const action = typeof req.query.action === 'string' ? req.query.action : '';
     const actorUserId = typeof req.query.actorUserId === 'string' ? req.query.actorUserId : '';
@@ -130,22 +135,23 @@ export function createAuditRouter(db: DatabaseSync, config: AppConfig): Router {
     const params: Array<string | number> = [];
 
     if (unit && unit !== 'ALL') {
-      sql += ' AND unit LIKE ?';
       params.push(`%${unit}%`);
+      sql += ' AND unit LIKE $' + params.length;
     }
     if (action) {
-      sql += ' AND action = ?';
       params.push(action);
+      sql += ' AND action = $' + params.length;
     }
     if (actorUserId) {
-      sql += ' AND actor_user_id = ?';
       params.push(actorUserId);
+      sql += ' AND actor_user_id = $' + params.length;
     }
 
-    sql += ' ORDER BY created_at DESC LIMIT ?';
     params.push(limit);
+    sql += ' ORDER BY created_at DESC LIMIT $' + params.length;
 
-    const logs = db.prepare(sql).all(...params);
+    const logsResult = await pool.query(sql, params);
+    const logs = logsResult.rows;
     res.json({ logs });
   });
 
@@ -162,12 +168,13 @@ const settingsUpdateSchema = z.object({
   lgpd_retention_years: z.coerce.number().int().min(1).max(30).optional(),
 });
 
-export function createSettingsRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createSettingsRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
-  router.use(authenticateMiddleware(db, config), requireRole('DONO'));
+  router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
-  router.get('/', (_req, res) => {
-    const rows = db.prepare('SELECT key, value, updated_at FROM settings').all() as Array<{
+  router.get('/', async (_req, res) => {
+    const rowsResult = await pool.query('SELECT key, value, updated_at FROM settings');
+    const rows = rowsResult.rows as Array<{
       key: string;
       value: string;
       updated_at: string;
@@ -176,7 +183,7 @@ export function createSettingsRouter(db: DatabaseSync, config: AppConfig): Route
     res.json({ settings });
   });
 
-  router.put('/', (req, res) => {
+  router.put('/', async (req, res) => {
     const parsed = settingsUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Configurações inválidas.' });
@@ -184,18 +191,18 @@ export function createSettingsRouter(db: DatabaseSync, config: AppConfig): Route
     }
 
     const now = new Date().toISOString();
-    const stmt = db.prepare(
-      'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)'
-    );
 
     for (const [k, v] of Object.entries(parsed.data)) {
       if (v !== undefined) {
-        stmt.run(k, String(v), now);
+        await pool.query(
+          'INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = $3',
+          [k, String(v), now]
+        );
       }
     }
 
     const actor = req.actor!;
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -207,7 +214,8 @@ export function createSettingsRouter(db: DatabaseSync, config: AppConfig): Route
       ipAddress: getClientIp(req),
     });
 
-    const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
+    const rowsResult = await pool.query('SELECT key, value FROM settings');
+    const rows = rowsResult.rows as Array<{
       key: string;
       value: string;
     }>;

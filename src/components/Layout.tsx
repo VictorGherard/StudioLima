@@ -26,6 +26,7 @@ import { UNIT_LABELS, type UnitFilter } from '../types';
 import { apiFetch } from '../api/client';
 import { Modal } from './Modal';
 import { StudioLimaLogo } from './StudioLimaLogo';
+import { BirthdayNotifications } from './BirthdayNotifications';
 
 interface NavItem {
   to: string;
@@ -264,6 +265,10 @@ export function Layout() {
               <MapPin className="h-3.5 w-3.5 text-[#B48832]" />
               {activeAddress}
             </span>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <BirthdayNotifications />
           </div>
         </header>
 

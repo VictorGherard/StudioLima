@@ -175,6 +175,18 @@ test('RBAC, unit isolation, LGPD encryption, password reset, and idle timeout', 
       403
     );
 
+    // Instructor CANNOT bulk export or bulk import clients (DONO-only)
+    assert.equal((await instrLaf.request('GET', '/api/clients/export')).status, 403);
+    assert.equal(
+      (
+        await instrLaf.request('POST', '/api/clients/import', {
+          format: 'json',
+          content: '{"clients":[]}',
+        })
+      ).status,
+      403
+    );
+
     // Instructor CAN list and register payments in their own unit (without financial report totals)
     const instrPayments = await instrLaf.request('GET', '/api/payments');
     assert.equal(instrPayments.status, 200);
@@ -223,6 +235,49 @@ test('RBAC, unit isolation, LGPD encryption, password reset, and idle timeout', 
       403
     );
 
+    // Monthly membership control: DONO sees totals, INSTRUTOR sees only own unit without totals
+    const donoMonthly = await dono.request('GET', '/api/payments/monthly?month=2027-01&unit=ALL');
+    assert.equal(donoMonthly.status, 200);
+    assert.ok(donoMonthly.data.totals !== null);
+
+    const instrMonthly = await instrLaf.request('GET', '/api/payments/monthly?month=2027-01');
+    assert.equal(instrMonthly.status, 200);
+    assert.equal(instrMonthly.data.totals, null);
+    assert.ok(instrMonthly.data.items.every((i: any) => i.unit === 'LAFAIETE'));
+
+    // Instructor CANNOT access or pay monthly fees for another unit (403)
+    assert.equal(
+      (await instrLaf.request('GET', '/api/payments/monthly?month=2027-01&unit=MONSENHOR')).status,
+      403
+    );
+    assert.equal(
+      (
+        await instrLaf.request('POST', '/api/payments/monthly/pay', {
+          clientId: monsenhorClient.id,
+          month: '2027-01',
+          amountCents: 45000,
+          method: 'PIX',
+        })
+      ).status,
+      403
+    );
+
+    // Instructor CAN generate and pay monthly fees for own unit (LAFAIETE)
+    const genRes = await instrLaf.request('POST', '/api/payments/monthly/generate', {
+      month: '2027-01',
+      unit: 'LAFAIETE',
+    });
+    assert.equal(genRes.status, 201);
+    assert.ok(genRes.data.createdCount >= 1);
+
+    const payMonthlyRes = await instrLaf.request('POST', '/api/payments/monthly/pay', {
+      clientId: lafaieteClient.id,
+      month: '2027-01',
+      amountCents: 42000,
+      method: 'PIX',
+    });
+    assert.equal(payMonthlyRes.status, 200);
+
     // Instructor CANNOT access dashboard, users, audit-logs, settings
     assert.equal((await instrLaf.request('GET', '/api/dashboard')).status, 403);
     assert.equal((await instrLaf.request('GET', '/api/users')).status, 403);
@@ -233,17 +288,27 @@ test('RBAC, unit isolation, LGPD encryption, password reset, and idle timeout', 
       403
     );
 
-    // Instructor CAN create client in LAFAIETE, schedule, mark attendance, and add clinical evolution
+    // Instructor CAN create client in LAFAIETE (with DD/MM/AAAA birthday), schedule, mark attendance, and add clinical evolution
+    const nowLocal = new Date();
+    const todayBr = `${String(nowLocal.getDate()).padStart(2, '0')}/${String(nowLocal.getMonth() + 1).padStart(2, '0')}/1990`;
     const newClientRes = await instrLaf.request('POST', '/api/clients', {
       unit: 'LAFAIETE',
       name: 'Paciente Novo Lafaiete',
       cpf: '99988877766',
       phone: '(31) 98765-4321',
+      birthDate: todayBr,
       healthNotes: 'Dor cervical leve',
       lgpdConsent: true,
     });
     assert.equal(newClientRes.status, 201);
     const createdClientId = newClientRes.data.client.id;
+
+    // Birthday reminder endpoint respects unit isolation and highlights today's birthday
+    const bdayRes = await instrLaf.request('GET', '/api/clients/birthdays?days=14');
+    assert.equal(bdayRes.status, 200);
+    assert.ok(bdayRes.data.upcoming.some((b: any) => b.id === createdClientId && b.isToday === true));
+    assert.ok(bdayRes.data.upcoming.every((b: any) => b.unit === 'LAFAIETE'));
+    assert.equal((await instrLaf.request('GET', '/api/clients/birthdays?unit=MONSENHOR')).status, 403);
 
     const newApptRes = await instrLaf.request('POST', '/api/appointments', {
       unit: 'LAFAIETE',
@@ -375,7 +440,31 @@ test('RBAC, unit isolation, LGPD encryption, password reset, and idle timeout', 
     assert.ok(actions.has('SESSION_IDLE_TIMEOUT'));
     assert.ok(actions.has('PASSWORD_RESET_COMPLETED'));
 
-    // 8. DONO can delete the test client
+    // 8. DONO can bulk export (JSON & CSV) and import clients (for Railway migration)
+    const exportJson = await dono.request('GET', '/api/clients/export?unit=ALL&format=json');
+    assert.equal(exportJson.status, 200);
+    assert.ok(exportJson.data.clients.length >= 6);
+
+    const importNew = await dono.request('POST', '/api/clients/import', {
+      format: 'csv',
+      mode: 'skip',
+      content:
+        '"Nome";"Data de Nascimento";"CPF Completo";"Contato";"Unidade";"Presenca / Agendamentos";"Status"\n"Maria Importada Railway";"15/08/1980";"111.222.333-44";"31 99999-8888";"Monsenhor";"Sem agendamentos";""',
+    });
+    assert.equal(importNew.status, 201);
+    assert.equal(importNew.data.importedCount, 1);
+
+    // Re-importing same client in skip mode ignores duplicate
+    const importSkip = await dono.request('POST', '/api/clients/import', {
+      format: 'json',
+      mode: 'skip',
+      content: JSON.stringify({ clients: [{ name: 'Maria Importada Railway', unit: 'MONSENHOR', phone: '31 99999-8888' }] }),
+    });
+    assert.equal(importSkip.status, 201);
+    assert.equal(importSkip.data.importedCount, 0);
+    assert.equal(importSkip.data.skippedCount, 1);
+
+    // 9. DONO can delete the test client
     const delClient = await dono.request('DELETE', `/api/clients/${createdClientId}`);
     assert.equal(delClient.status, 200);
   } finally {

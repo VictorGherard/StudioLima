@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Pool } from 'pg';
 import { z } from 'zod';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
 import {
@@ -45,7 +45,7 @@ function serializeUserRow(row: {
   role: UserRole;
   units_json: string;
   specialty: string;
-  active: number;
+  active: boolean;
   created_at: string;
   updated_at: string;
 }) {
@@ -56,45 +56,44 @@ function serializeUserRow(row: {
     role: row.role,
     units: parseUnitsJson(row.units_json, row.role),
     specialty: row.specialty,
-    active: row.active === 1,
+    active: row.active,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createUsersRouter(pool: Pool, config: AppConfig): Router {
   const router = Router();
 
   // Strictly DONO-only for the entire /api/users admin panel
-  router.use(authenticateMiddleware(db, config), requireRole('DONO'));
+  router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
-  router.get('/', (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at
-         FROM users
-         ORDER BY role ASC, name ASC`
-      )
-      .all() as Array<{
+  router.get('/', async (_req, res) => {
+    const usersResult = await pool.query(
+      `SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at
+       FROM users
+       ORDER BY role ASC, name ASC`
+    );
+    const rows = usersResult.rows as Array<{
       id: string;
       name: string;
       email: string;
       role: UserRole;
       units_json: string;
       specialty: string;
-      active: number;
+      active: boolean;
       created_at: string;
       updated_at: string;
     }>;
 
     const now = Date.now();
-    const pendingResets = db
-      .prepare(
-        `SELECT user_id, COUNT(*) AS cnt FROM password_reset_tokens
-         WHERE used_at IS NULL AND expires_at >= ?
-         GROUP BY user_id`
-      )
-      .all(now) as Array<{ user_id: string; cnt: number }>;
+    const pendingResetsResult = await pool.query(
+      `SELECT user_id, COUNT(*) AS cnt FROM password_reset_tokens
+       WHERE used_at IS NULL AND expires_at >= $1
+       GROUP BY user_id`,
+      [now]
+    );
+    const pendingResets = pendingResetsResult.rows as Array<{ user_id: string; cnt: number }>;
 
     const pendingMap = new Map(pendingResets.map((r) => [r.user_id, r.cnt > 0]));
 
@@ -106,7 +105,7 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     });
   });
 
-  router.post('/', (req, res) => {
+  router.post('/', async (req, res) => {
     const parsed = createUserSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
@@ -114,8 +113,8 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const { name, email, password, role, units, specialty, active } = parsed.data;
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-    if (existing) {
+    const existingResult = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    if (existingResult.rows.length > 0) {
       res.status(409).json({ error: 'Já existe um usuário cadastrado com este e-mail.' });
       return;
     }
@@ -124,25 +123,26 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(
+    await pool.query(
       `INSERT INTO users (
         id, name, email, password_hash, role, units_json, specialty, active, token_version, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-    ).run(
-      id,
-      name,
-      email.toLowerCase(),
-      hashPassword(password),
-      role,
-      JSON.stringify(effectiveUnits),
-      specialty,
-      active ? 1 : 0,
-      now,
-      now
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)`,
+      [
+        id,
+        name,
+        email.toLowerCase(),
+        hashPassword(password),
+        role,
+        JSON.stringify(effectiveUnits),
+        specialty,
+        active,
+        now,
+        now,
+      ]
     );
 
     const actor = req.actor!;
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -155,27 +155,27 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
       ipAddress: getClientIp(req),
     });
 
-    const created = db
-      .prepare(
-        'SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at FROM users WHERE id = ?'
-      )
-      .get(id) as Parameters<typeof serializeUserRow>[0];
+    const createdResult = await pool.query(
+      'SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at FROM users WHERE id = $1',
+      [id]
+    );
+    const created = createdResult.rows[0] as Parameters<typeof serializeUserRow>[0];
 
     res.status(201).json({ user: serializeUserRow(created) });
   });
 
-  router.patch('/:id', (req, res) => {
+  router.patch('/:id', async (req, res) => {
     const parsed = updateUserSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
       return;
     }
 
-    const existing = db
-      .prepare(
-        'SELECT id, name, email, role, units_json, specialty, active, token_version FROM users WHERE id = ?'
-      )
-      .get(req.params.id) as
+    const existingResult = await pool.query(
+      'SELECT id, name, email, role, units_json, specialty, active, token_version FROM users WHERE id = $1',
+      [req.params.id]
+    );
+    const existing = existingResult.rows[0] as
       | {
           id: string;
           name: string;
@@ -183,7 +183,7 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
           role: UserRole;
           units_json: string;
           specialty: string;
-          active: number;
+          active: boolean;
           token_version: number;
         }
       | undefined;
@@ -195,20 +195,22 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const actor = req.actor!;
     const nextRole: UserRole = parsed.data.role ?? existing.role;
-    const nextActive = parsed.data.active !== undefined ? (parsed.data.active ? 1 : 0) : existing.active;
+    const nextActive = parsed.data.active !== undefined ? parsed.data.active : existing.active;
 
     // Prevent owner from locking themselves out or leaving zero active owners
-    if (existing.id === actor.userId && (nextActive === 0 || nextRole !== 'DONO')) {
+    if (existing.id === actor.userId && (!nextActive || nextRole !== 'DONO')) {
       res.status(400).json({
         error: 'Você não pode desativar sua própria conta ou remover seu próprio perfil de DONO.',
       });
       return;
     }
 
-    if (existing.role === 'DONO' && (nextRole !== 'DONO' || nextActive === 0)) {
-      const otherOwners = db
-        .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'DONO' AND active = 1 AND id != ?")
-        .get(existing.id) as { cnt: number };
+    if (existing.role === 'DONO' && (nextRole !== 'DONO' || !nextActive)) {
+      const otherOwnersResult = await pool.query(
+        "SELECT COUNT(*) AS cnt FROM users WHERE role = 'DONO' AND active = true AND id != $1",
+        [existing.id]
+      );
+      const otherOwners = otherOwnersResult.rows[0] as { cnt: number };
       if (otherOwners.cnt === 0) {
         res.status(400).json({ error: 'Deve existir ao menos um DONO ativo no sistema.' });
         return;
@@ -217,10 +219,11 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const nextEmail = parsed.data.email ? parsed.data.email.toLowerCase() : existing.email;
     if (nextEmail !== existing.email) {
-      const conflict = db
-        .prepare('SELECT id FROM users WHERE email = ? AND id != ?')
-        .get(nextEmail, existing.id);
-      if (conflict) {
+      const conflictResult = await pool.query(
+        'SELECT id FROM users WHERE email = $1 AND id != $2',
+        [nextEmail, existing.id]
+      );
+      if (conflictResult.rows.length > 0) {
         res.status(409).json({ error: 'E-mail já está em uso por outro usuário.' });
         return;
       }
@@ -234,32 +237,33 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const nextName = parsed.data.name ?? existing.name;
     const nextSpecialty = parsed.data.specialty ?? existing.specialty;
-    const shouldRevokeSessions = nextActive === 0 || nextRole !== existing.role;
+    const shouldRevokeSessions = !nextActive || nextRole !== existing.role;
     const nextTokenVersion = shouldRevokeSessions ? existing.token_version + 1 : existing.token_version;
     const now = new Date().toISOString();
 
-    db.prepare(
+    await pool.query(
       `UPDATE users
-       SET name = ?, email = ?, role = ?, units_json = ?, specialty = ?, active = ?, token_version = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextName,
-      nextEmail,
-      nextRole,
-      JSON.stringify(nextUnits),
-      nextSpecialty,
-      nextActive,
-      nextTokenVersion,
-      now,
-      existing.id
+       SET name = $1, email = $2, role = $3, units_json = $4, specialty = $5, active = $6, token_version = $7, updated_at = $8
+       WHERE id = $9`,
+      [
+        nextName,
+        nextEmail,
+        nextRole,
+        JSON.stringify(nextUnits),
+        nextSpecialty,
+        nextActive,
+        nextTokenVersion,
+        now,
+        existing.id,
+      ]
     );
 
     if (shouldRevokeSessions) {
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(existing.id);
+      await pool.query('DELETE FROM sessions WHERE user_id = $1', [existing.id]);
     }
 
     const action = nextActive !== existing.active ? 'USER_STATUS_CHANGE' : 'USER_UPDATE';
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -267,29 +271,31 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
       entityType: 'USER',
       entityId: existing.id,
       unit: nextUnits.join(','),
-      summary: `Usuário atualizado: ${nextName} (${nextRole}, ${nextActive === 1 ? 'Ativo' : 'Inativo'}).`,
+      summary: `Usuário atualizado: ${nextName} (${nextRole}, ${nextActive ? 'Ativo' : 'Inativo'}).`,
       details: {
         role: nextRole,
         units: nextUnits,
-        active: nextActive === 1,
+        active: nextActive,
       },
       ipAddress: getClientIp(req),
     });
 
-    const updated = db
-      .prepare(
-        'SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at FROM users WHERE id = ?'
-      )
-      .get(existing.id) as Parameters<typeof serializeUserRow>[0];
+    const updatedResult = await pool.query(
+      'SELECT id, name, email, role, units_json, specialty, active, created_at, updated_at FROM users WHERE id = $1',
+      [existing.id]
+    );
+    const updated = updatedResult.rows[0] as Parameters<typeof serializeUserRow>[0];
 
     res.json({ user: serializeUserRow(updated) });
   });
 
-  router.post('/:id/reset-code', (req, res) => {
-    const user = db
-      .prepare('SELECT id, name, email, role, active FROM users WHERE id = ?')
-      .get(req.params.id) as
-      | { id: string; name: string; email: string; role: string; active: number }
+  router.post('/:id/reset-code', async (req, res) => {
+    const userResult = await pool.query(
+      'SELECT id, name, email, role, active FROM users WHERE id = $1',
+      [req.params.id]
+    );
+    const user = userResult.rows[0] as
+      | { id: string; name: string; email: string; role: string; active: boolean }
       | undefined;
 
     if (!user) {
@@ -301,13 +307,14 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     const now = Date.now();
     const expiresAt = now + 15 * 60 * 1000;
 
-    db.prepare(
+    await pool.query(
       `INSERT INTO password_reset_tokens (id, user_id, code_hash, requested_by, expires_at, created_at)
-       VALUES (?, ?, ?, 'DONO', ?, ?)`
-    ).run(crypto.randomUUID(), user.id, hashToken(code), expiresAt, new Date(now).toISOString());
+       VALUES ($1, $2, $3, 'DONO', $4, $5)`,
+      [crypto.randomUUID(), user.id, hashToken(code), expiresAt, new Date(now).toISOString()]
+    );
 
     const actor = req.actor!;
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -325,16 +332,18 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     });
   });
 
-  router.post('/:id/set-password', (req, res) => {
+  router.post('/:id/set-password', async (req, res) => {
     const parsed = setPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Senha inválida.' });
       return;
     }
 
-    const user = db
-      .prepare('SELECT id, name, token_version FROM users WHERE id = ?')
-      .get(req.params.id) as { id: string; name: string; token_version: number } | undefined;
+    const userResult = await pool.query(
+      'SELECT id, name, token_version FROM users WHERE id = $1',
+      [req.params.id]
+    );
+    const user = userResult.rows[0] as { id: string; name: string; token_version: number } | undefined;
 
     if (!user) {
       res.status(404).json({ error: 'Usuário não encontrado.' });
@@ -342,13 +351,14 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const now = new Date().toISOString();
-    db.prepare(
-      'UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?'
-    ).run(hashPassword(parsed.data.newPassword), user.token_version + 1, now, user.id);
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    await pool.query(
+      'UPDATE users SET password_hash = $1, token_version = $2, updated_at = $3 WHERE id = $4',
+      [hashPassword(parsed.data.newPassword), user.token_version + 1, now, user.id]
+    );
+    await pool.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
 
     const actor = req.actor!;
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,
@@ -362,16 +372,18 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     res.json({ ok: true });
   });
 
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', async (req, res) => {
     const actor = req.actor!;
     if (req.params.id === actor.userId) {
       res.status(400).json({ error: 'Você não pode excluir sua própria conta.' });
       return;
     }
 
-    const user = db
-      .prepare('SELECT id, name, email, role FROM users WHERE id = ?')
-      .get(req.params.id) as { id: string; name: string; email: string; role: UserRole } | undefined;
+    const userResult = await pool.query(
+      'SELECT id, name, email, role FROM users WHERE id = $1',
+      [req.params.id]
+    );
+    const user = userResult.rows[0] as { id: string; name: string; email: string; role: UserRole } | undefined;
 
     if (!user) {
       res.status(404).json({ error: 'Usuário não encontrado.' });
@@ -379,18 +391,20 @@ export function createUsersRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     if (user.role === 'DONO') {
-      const otherOwners = db
-        .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'DONO' AND active = 1 AND id != ?")
-        .get(user.id) as { cnt: number };
+      const otherOwnersResult = await pool.query(
+        "SELECT COUNT(*) AS cnt FROM users WHERE role = 'DONO' AND active = true AND id != $1",
+        [user.id]
+      );
+      const otherOwners = otherOwnersResult.rows[0] as { cnt: number };
       if (otherOwners.cnt === 0) {
         res.status(400).json({ error: 'Não é possível excluir o único DONO ativo do sistema.' });
         return;
       }
     }
 
-    db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    await pool.query('DELETE FROM users WHERE id = $1', [user.id]);
 
-    recordAuditLog(db, {
+    await recordAuditLog(pool, {
       actorUserId: actor.userId,
       actorName: actor.name,
       actorRole: actor.role,

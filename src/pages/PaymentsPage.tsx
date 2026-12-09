@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CreditCard, Plus, Trash2 } from 'lucide-react';
+import { CalendarCheck2, CreditCard, ListChecks, Plus, Trash2 } from 'lucide-react';
 import { apiFetch, formatCurrencyBRL, formatDateBR } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { Modal } from '../components/Modal';
+import { MonthlyControlSection } from '../components/MonthlyControlSection';
 import { PaymentStatusBadge, UnitBadge } from '../components/StatusBadge';
 import {
   UNIT_LABELS,
@@ -24,6 +25,7 @@ interface PaymentsResponse {
 
 export function PaymentsPage() {
   const { user, selectedUnit } = useAuth();
+  const [activeTab, setActiveTab] = useState<'MONTHLY' | 'TRANSACTIONS'>('MONTHLY');
   const [data, setData] = useState<PaymentsResponse | null>(null);
   const [clients, setClients] = useState<ClientSummary[]>([]);
   const [statusFilter, setStatusFilter] = useState('');
@@ -135,77 +137,112 @@ export function PaymentsPage() {
   };
 
   const formClients = clients.filter((c) => c.unit === formUnit);
+  const report = data?.report ?? null;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="no-print print:hidden flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">
-            {isOwner ? 'Pagamentos & Relatórios Financeiros' : 'Registro de Pagamentos'}
+            {isOwner ? 'Mensalidades & Pagamentos' : 'Mensalidades & Pagamentos'}
           </h1>
           <p className="text-sm text-slate-500">
             {isOwner
-              ? 'Relatórios financeiros por unidade (Lafaiete e Monsenhor) e consolidado.'
-              : 'Registre e acompanhe pagamentos dos clientes da sua unidade.'}
+              ? 'Controle mensal por cliente com tabela imprimível, lançamentos e relatórios financeiros.'
+              : 'Controle de mensalidades e registro de pagamentos dos clientes da sua unidade.'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 rounded-xl bg-[#C89F4D] px-4 py-2.5 text-sm font-semibold text-[#141312] font-semibold hover:bg-[#B48C3B]"
-        >
-          <Plus className="h-4 w-4" />
-          Novo Pagamento
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('MONTHLY')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+                activeTab === 'MONTHLY'
+                  ? 'bg-[#141311] text-[#F2D78C]'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <CalendarCheck2 className="h-4 w-4" />
+              Controle de Mensalidades
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('TRANSACTIONS')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+                activeTab === 'TRANSACTIONS'
+                  ? 'bg-[#141311] text-[#F2D78C]'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ListChecks className="h-4 w-4" />
+              {isOwner ? 'Lançamentos & Relatórios' : 'Lançamentos Avulsos'}
+            </button>
+          </div>
+          {activeTab === 'TRANSACTIONS' && (
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#C89F4D] px-4 py-2.5 text-sm font-semibold text-[#141312] hover:bg-[#B48C3B]"
+            >
+              <Plus className="h-4 w-4" />
+              Novo Pagamento
+            </button>
+          )}
+        </div>
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-sm text-rose-800">
-          {error}
-        </div>
-      )}
+      {activeTab === 'MONTHLY' ? (
+        <MonthlyControlSection onDataChanged={() => void load()} />
+      ) : (
+        <>
+          {error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-sm text-rose-800">
+              {error}
+            </div>
+          )}
 
-      {/* Financial Report Cards: DONO-only */}
-      {isOwner && data?.report && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {(['LAFAIETE', 'MONSENHOR'] as const).map((unit) => {
-            const rep = data.report!.byUnit[unit];
-            return (
-              <div key={unit} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+          {/* Financial Report Cards: DONO-only */}
+          {isOwner && report && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {(['LAFAIETE', 'MONSENHOR'] as const).map((unit) => {
+                const rep = report.byUnit[unit];
+                return (
+                  <div key={unit} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                    <div className="flex items-center justify-between mb-2">
+                      <UnitBadge unit={unit} />
+                      <span className="text-xs text-slate-500">{rep.totalCount} lançamentos</span>
+                    </div>
+                    <p className="text-xs text-slate-500">Recebido</p>
+                    <p className="text-xl font-bold text-emerald-700">{formatCurrencyBRL(rep.paidCents)}</p>
+                    <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
+                      <span>Pendente: {formatCurrencyBRL(rep.pendingCents)}</span>
+                      <span>Estornado: {formatCurrencyBRL(rep.refundedCents)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="rounded-2xl border border-[#DFC996] bg-[#FAF5E8]/70 p-5 shadow-xs">
                 <div className="flex items-center justify-between mb-2">
-                  <UnitBadge unit={unit} />
-                  <span className="text-xs text-slate-500">{rep.totalCount} lançamentos</span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#C89F4D] px-2.5 py-0.5 text-xs font-semibold text-[#141312]">
+                    <CreditCard className="h-3 w-3" /> Consolidado (Ambas)
+                  </span>
+                  <span className="text-xs text-slate-600">
+                    {report.consolidated.totalCount} lançamentos
+                  </span>
                 </div>
-                <p className="text-xs text-slate-500">Recebido</p>
-                <p className="text-xl font-bold text-emerald-700">{formatCurrencyBRL(rep.paidCents)}</p>
-                <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
-                  <span>Pendente: {formatCurrencyBRL(rep.pendingCents)}</span>
-                  <span>Estornado: {formatCurrencyBRL(rep.refundedCents)}</span>
+                <p className="text-xs text-slate-600">Total Recebido</p>
+                <p className="text-xl font-bold text-[#3B2C0F]">
+                  {formatCurrencyBRL(report.consolidated.paidCents)}
+                </p>
+                <div className="mt-2 flex items-center justify-between text-xs text-slate-700">
+                  <span>Pendente: {formatCurrencyBRL(report.consolidated.pendingCents)}</span>
+                  <span>Estornado: {formatCurrencyBRL(report.consolidated.refundedCents)}</span>
                 </div>
               </div>
-            );
-          })}
-
-          <div className="rounded-2xl border border-[#DFC996] bg-[#FAF5E8]/70 p-5 shadow-xs">
-            <div className="flex items-center justify-between mb-2">
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#C89F4D] px-2.5 py-0.5 text-xs font-semibold text-[#141312] font-semibold">
-                <CreditCard className="h-3 w-3" /> Consolidado (Ambas)
-              </span>
-              <span className="text-xs text-slate-600">
-                {data.report!.consolidated.totalCount} lançamentos
-              </span>
             </div>
-            <p className="text-xs text-slate-600">Total Recebido</p>
-            <p className="text-xl font-bold text-[#3B2C0F]">
-              {formatCurrencyBRL(data.report!.consolidated.paidCents)}
-            </p>
-            <div className="mt-2 flex items-center justify-between text-xs text-slate-700">
-              <span>Pendente: {formatCurrencyBRL(data.report!.consolidated.pendingCents)}</span>
-              <span>Estornado: {formatCurrencyBRL(data.report!.consolidated.refundedCents)}</span>
-            </div>
-          </div>
-        </div>
-      )}
+          )}
 
       {/* Filters */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-wrap gap-3 items-end">
@@ -326,6 +363,8 @@ export function PaymentsPage() {
           </table>
         </div>
       </div>
+        </>
+      )}
 
       <Modal open={modalOpen} title="Registrar Pagamento" onClose={() => setModalOpen(false)}>
         <form onSubmit={handleCreate} className="space-y-4">
