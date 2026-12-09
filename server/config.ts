@@ -22,7 +22,9 @@ export interface AppConfig {
 function resolveOrGenerateKey(envVarName: string, keyFilePath: string): Buffer {
   const fromEnv = process.env[envVarName];
   if (fromEnv && fromEnv.trim().length > 0) {
-    return crypto.createHash('sha256').update(fromEnv.trim()).digest();
+    const trimmed = fromEnv.trim();
+    if (/^[0-9a-f]{64}$/i.test(trimmed)) return Buffer.from(trimmed, 'hex');
+    return crypto.createHash('sha256').update(trimmed).digest();
   }
 
   if (fs.existsSync(keyFilePath)) {
@@ -39,6 +41,9 @@ function resolveOrGenerateKey(envVarName: string, keyFilePath: string): Buffer {
 }
 
 export function loadConfig(overrides?: Partial<{ dbUrl: string; dataKey: Buffer; port: number }>): AppConfig {
+  if (!overrides?.dbUrl && !process.env.DATABASE_URL && process.env.NODE_ENV === 'production') {
+    throw new Error('DATABASE_URL nao configurada. Defina a variavel de ambiente DATABASE_URL (ex.: Supabase) no servico Railway.');
+  }
   const dbUrl = overrides?.dbUrl ?? process.env.DATABASE_URL ?? 'postgresql://postgres:postgres@localhost:5432/fisio';
   const keyDir = path.resolve(process.cwd(), 'data');
   const dataKey =
