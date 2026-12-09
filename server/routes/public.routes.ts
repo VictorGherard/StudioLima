@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import { getClientIp, HttpError } from '../security/auth.js';
@@ -52,7 +52,7 @@ function normalizeBirthDate(raw: string): string {
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
-export function createPublicRouter(pool: Pool, config: AppConfig): Router {
+export function createPublicRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
 
   // Throttle public self-registration per IP to mitigate spam (10 tries / 10 min).

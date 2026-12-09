@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import {
@@ -14,7 +14,7 @@ import {
 } from '../security/auth.js';
 import { generateResetCode, hashPassword, hashToken, verifyPassword } from '../security/crypto.js';
 import { recordAuditLog } from '../security/audit.js';
-import { getIdleTimeoutMinutes } from '../db/pg-init.js';
+import { getIdleTimeoutMinutes } from '../db/init.js';
 import { createRateLimiter } from '../security/rate-limit.js';
 
 const loginSchema = z.object({
@@ -37,7 +37,7 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8, 'A nova senha deve ter pelo menos 8 caracteres.'),
 });
 
-export function createAuthRouter(pool: Pool, config: AppConfig): Router {
+export function createAuthRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   const requireAuth = authenticateMiddleware(pool, config);
 
@@ -117,7 +117,7 @@ export function createAuthRouter(pool: Pool, config: AppConfig): Router {
     const { rawToken } = await createSession(pool, user, req);
     setSessionCookie(res, config, rawToken);
 
-    const idleTimeoutMinutes = await getIdleTimeoutMinutes();
+    const idleTimeoutMinutes = getIdleTimeoutMinutes(pool);
     recordAuditLog(pool, {
       actorUserId: user.id,
       actorName: user.name,

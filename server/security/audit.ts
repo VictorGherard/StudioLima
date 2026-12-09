@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 
 export interface AuditEntryInput {
   actorUserId?: string | null;
@@ -14,7 +14,7 @@ export interface AuditEntryInput {
   ipAddress?: string;
 }
 
-export async function recordAuditLog(pool: Pool, entry: AuditEntryInput): Promise<void> {
+export async function recordAuditLog(pool: DbPool, entry: AuditEntryInput): Promise<void> {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   await pool.query(

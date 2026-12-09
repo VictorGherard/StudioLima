@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
 import {
@@ -103,7 +103,7 @@ function summarizePayments(
   };
 }
 
-export function createPaymentsRouter(pool: Pool, config: AppConfig): Router {
+export function createPaymentsRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
 
   // Unit-scoped access for DONO and INSTRUTOR; financial reports & deletions remain DONO-only

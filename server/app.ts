@@ -3,11 +3,11 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
-import type { Pool } from 'pg';
+import type { DatabaseSync } from 'node:sqlite';
 import { loadConfig, type AppConfig } from './config.js';
-import { createPool, query } from './db/pg-database.js';
-import { initializeDatabase } from './db/pg-init.js';
-import { seedDatabaseIfEmpty } from './db/pg-seed.js';
+import { createDbPool, type DbPool } from './db/database.js';
+import { initializeDatabase } from './db/init.js';
+import { seedDatabaseIfEmpty } from './db/seed.js';
 import { encryptSensitive, hashPassword, maskCpf } from './security/crypto.js';
 import { HttpError } from './security/auth.js';
 import { createAuthRouter } from './routes/auth.routes.js';
@@ -20,11 +20,12 @@ import { createPublicRouter } from './routes/public.routes.js';
 
 export interface AppInstance {
   app: express.Express;
-  pool: Pool;
+  db: DatabaseSync;
+  pool: DbPool;
   config: AppConfig;
 }
 
-async function runSeedIfEmpty(pool: Pool, config: AppConfig): Promise<void> {
+async function runSeedIfEmpty(pool: DbPool, config: AppConfig): Promise<void> {
   const existingUsers = await pool.query('SELECT COUNT(*)::text AS cnt FROM users');
   if (Number(existingUsers.rows[0]?.cnt ?? '0') > 0) {
     return;
@@ -349,25 +350,23 @@ async function runSeedIfEmpty(pool: Pool, config: AppConfig): Promise<void> {
   );
 }
 
-export async function createApp(options?: {
-  dbUrl?: string;
+export function createApp(options?: {
+  dbPath?: string;
   dataKey?: Buffer;
   port?: number;
   seed?: boolean;
-}): Promise<AppInstance> {
+}): AppInstance {
   const config = loadConfig({
-    dbUrl: options?.dbUrl,
+    dbPath: options?.dbPath,
     dataKey: options?.dataKey,
     port: options?.port,
   });
 
-  // Initialize pool and schema
-  const pool = createPool(config);
-  await initializeDatabase(config);
+  const pool = createDbPool(config);
+  initializeDatabase(pool);
 
-  // Seed if empty
   if (options?.seed !== false) {
-    await runSeedIfEmpty(pool, config);
+    runSeedIfEmpty(pool, config);
   }
 
   const app = express();
@@ -435,5 +434,5 @@ export async function createApp(options?: {
     res.status(500).json({ error: 'Erro interno do servidor.' });
   });
 
-  return { app, pool, config };
+  return { app, db: pool.db, pool, config };
 }

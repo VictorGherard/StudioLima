@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
-import { getIdleTimeoutMinutes } from '../db/pg-init.js';
+import { getIdleTimeoutMinutes } from '../db/init.js';
 import { generateOpaqueToken, hashToken } from './crypto.js';
 import { recordAuditLog } from './audit.js';
 
@@ -61,7 +61,7 @@ export function getClientIp(req: Request): string {
 }
 
 export async function createSession(
-  pool: Pool,
+  pool: DbPool,
   user: { id: string; token_version: number },
   req: Request
 ): Promise<{ rawToken: string; expiresAt: number }> {
@@ -110,7 +110,7 @@ export function clearSessionCookie(res: Response, config: AppConfig): void {
   });
 }
 
-export function authenticateMiddleware(pool: Pool, config: AppConfig) {
+export function authenticateMiddleware(pool: DbPool, config: AppConfig) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const rawToken = req.cookies?.[config.cookieName];
     if (!rawToken || typeof rawToken !== 'string') {
@@ -169,7 +169,7 @@ export function authenticateMiddleware(pool: Pool, config: AppConfig) {
     }
 
     const nowMs = Date.now();
-    const idleMinutes = await getIdleTimeoutMinutes();
+    const idleMinutes = getIdleTimeoutMinutes(pool);
     const idleTimeoutMs = idleMinutes * 60 * 1000;
 
     if (nowMs > row.expires_at) {

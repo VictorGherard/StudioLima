@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { query, run, transaction } from './pg-database.js';
+import { query, run, transaction } from './database.js';
 import { encryptSensitive, hashPassword, maskCpf } from '../security/crypto.js';
 
 function daysOffsetIso(offsetDays: number): string {
@@ -335,12 +335,14 @@ export async function seedDatabaseIfEmpty(dataKey: Buffer): Promise<void> {
   );
 }
 
-// Allow running as standalone script: `tsx server/db/pg-seed.ts`
+// Allow running as standalone script: `tsx server/db/seed.ts`
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { loadConfig } = await import('../config.js');
-  const { createPool } = await import('./pg-database.js');
+  const { createDbPool } = await import('./database.js');
+  const { initializeDatabase } = await import('./init.js');
   const config = loadConfig();
-  createPool(config);
+  const pool = createDbPool(config);
+  initializeDatabase(pool);
   await seedDatabaseIfEmpty(config.dataKey);
   console.log('Seed completed successfully');
   process.exit(0);

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import type { AppConfig, UnitCode } from '../config.js';
 import {
@@ -124,7 +124,7 @@ const updateAppointmentSchema = z.object({
   attendanceNote: z.string().trim().max(500).optional(),
 });
 
-export function createAppointmentsRouter(pool: Pool, config: AppConfig): Router {
+export function createAppointmentsRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   router.use(authenticateMiddleware(pool, config));
 

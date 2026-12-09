@@ -12,7 +12,7 @@ export const UNIT_LABELS: Record<UnitCode, string> = {
 
 export interface AppConfig {
   port: number;
-  dbUrl: string;           // PostgreSQL connection string
+  dbPath: string;
   dataKey: Buffer;
   cookieName: string;
   isProduction: boolean;
@@ -40,19 +40,18 @@ function resolveOrGenerateKey(envVarName: string, keyFilePath: string): Buffer {
   return generated;
 }
 
-export function loadConfig(overrides?: Partial<{ dbUrl: string; dataKey: Buffer; port: number }>): AppConfig {
-  if (!overrides?.dbUrl && !process.env.DATABASE_URL && process.env.NODE_ENV === 'production') {
-    throw new Error('DATABASE_URL nao configurada. Defina a variavel de ambiente DATABASE_URL (ex.: Supabase) no servico Railway.');
-  }
-  const dbUrl = overrides?.dbUrl ?? process.env.DATABASE_URL ?? 'postgresql://postgres:postgres@localhost:5432/fisio';
-  const keyDir = path.resolve(process.cwd(), 'data');
+export function loadConfig(overrides?: Partial<{ dbPath: string; dataKey: Buffer; port: number }>): AppConfig {
+  const dbPath = overrides?.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'fisio.db');
+  const keyDir = dbPath === ':memory:' ? path.resolve(process.cwd(), 'data') : path.dirname(dbPath);
   const dataKey =
     overrides?.dataKey ??
-    resolveOrGenerateKey('APP_DATA_KEY', path.join(keyDir, '.lgpd-key'));
+    (dbPath === ':memory:'
+      ? crypto.randomBytes(32)
+      : resolveOrGenerateKey('APP_DATA_KEY', path.join(keyDir, '.lgpd-key')));
 
   return {
     port: overrides?.port ?? Number(process.env.PORT ?? 3001),
-    dbUrl,
+    dbPath,
     dataKey,
     cookieName: 'fisio_session',
     isProduction: process.env.NODE_ENV === 'production',

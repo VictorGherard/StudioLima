@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import { ALL_UNITS, type AppConfig, type UnitCode } from '../config.js';
 import {
@@ -11,7 +11,7 @@ import {
 } from '../security/auth.js';
 import { recordAuditLog } from '../security/audit.js';
 
-export function createDashboardRouter(pool: Pool, config: AppConfig): Router {
+export function createDashboardRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
@@ -116,7 +116,7 @@ export function createDashboardRouter(pool: Pool, config: AppConfig): Router {
   return router;
 }
 
-export function createAuditRouter(pool: Pool, config: AppConfig): Router {
+export function createAuditRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 
@@ -168,7 +168,7 @@ const settingsUpdateSchema = z.object({
   lgpd_retention_years: z.coerce.number().int().min(1).max(30).optional(),
 });
 
-export function createSettingsRouter(pool: Pool, config: AppConfig): Router {
+export function createSettingsRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   router.use(authenticateMiddleware(pool, config), requireRole('DONO'));
 

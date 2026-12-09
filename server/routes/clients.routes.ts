@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Pool } from 'pg';
+import type { DbPool } from '../db/database.js';
 import { z } from 'zod';
 import type { AppConfig, UnitCode } from '../config.js';
 import {
@@ -177,7 +177,7 @@ function resolveImportCpf(cpfRaw: string): { rawForEncrypt: string; masked: stri
   return { rawForEncrypt: trimmed, masked: '***.***.***-**', hasFull: false };
 }
 
-export function createClientsRouter(pool: Pool, config: AppConfig): Router {
+export function createClientsRouter(pool: DbPool, config: AppConfig): Router {
   const router = Router();
   router.use(authenticateMiddleware(pool, config));
 
