@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Repeat } from 'lucide-react';
+import { ChevronDown, Repeat } from 'lucide-react';
 import { apiFetch, formatDateBR } from '../api/client';
 import { Modal } from './Modal';
 import {
@@ -96,6 +96,7 @@ export function AppointmentModal({
 }: AppointmentModalProps) {
   const [unit, setUnit] = useState<UnitCode>(defaultUnit);
   const [clientId, setClientId] = useState('');
+  const [clientIds, setClientIds] = useState<string[]>([]);
   const [instructorId, setInstructorId] = useState('');
   const [date, setDate] = useState(initialDate ?? new Date().toISOString().slice(0, 10));
   const [startTime, setStartTime] = useState('09:00');
@@ -114,6 +115,7 @@ export function AppointmentModal({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [showClientDropdown, setShowClientDropdown] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -133,6 +135,7 @@ export function AppointmentModal({
       const targetDate = initialDate || new Date().toISOString().slice(0, 10);
       setUnit(defaultUnit);
       setClientId(clients.find((c) => c.unit === defaultUnit)?.id ?? '');
+      setClientIds([]);
       setInstructorId(instructors.find((i) => i.units.includes(defaultUnit))?.id ?? '');
       setDate(targetDate);
       setStartTime('09:00');
@@ -149,6 +152,18 @@ export function AppointmentModal({
       setUntilDate('');
     }
   }, [open, editingAppt, initialDate, defaultUnit, clients, instructors]);
+
+  // Close dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (!target.closest('.relative')) {
+        setShowClientDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   const filteredClients = useMemo(
     () => clients.filter((c) => c.unit === unit),
@@ -206,31 +221,42 @@ export function AppointmentModal({
         onClose();
         await onSaved(1);
       } else {
-        const payload: Record<string, unknown> = {
-          unit,
-          clientId,
-          instructorId: instructorId || null,
-          date,
-          startTime,
-          endTime,
-          modality,
-          status,
-          attendanceNote: note,
-        };
-        if (recurring) {
-          payload.recurrence = {
-            enabled: true,
-            frequency,
-            daysOfWeek,
-            ...(endMode === 'UNTIL' && untilDate ? { untilDate } : { weeksCount }),
-          };
+        const selectedClients = clientIds.length > 0 ? clientIds : (clientId ? [clientId] : []);
+        if (selectedClients.length === 0) {
+          setError('Selecione pelo menos um cliente.');
+          setSaving(false);
+          return;
         }
-        const res = await apiFetch<{ createdCount?: number }>('/api/appointments', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+
+        let totalCreated = 0;
+        for (const cid of selectedClients) {
+          const payload: Record<string, unknown> = {
+            unit,
+            clientId: cid,
+            instructorId: instructorId || null,
+            date,
+            startTime,
+            endTime,
+            modality,
+            status,
+            attendanceNote: note,
+          };
+          if (recurring) {
+            payload.recurrence = {
+              enabled: true,
+              frequency,
+              daysOfWeek,
+              ...(endMode === 'UNTIL' && untilDate ? { untilDate } : { weeksCount }),
+            };
+          }
+          const res = await apiFetch<{ createdCount?: number }>('/api/appointments', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          totalCreated += res.createdCount ?? 1;
+        }
         onClose();
-        await onSaved(res.createdCount ?? 1);
+        await onSaved(totalCreated);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar agendamento.');
@@ -263,6 +289,7 @@ export function AppointmentModal({
                 const u = e.target.value as UnitCode;
                 setUnit(u);
                 setClientId(clients.find((c) => c.unit === u)?.id ?? '');
+                setClientIds([]);
                 setInstructorId(instructors.find((i) => i.units.includes(u))?.id ?? '');
               }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
@@ -293,20 +320,74 @@ export function AppointmentModal({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">Cliente</label>
-            <select
-              required
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            >
-              <option value="">Selecione...</option>
-              {filteredClients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Cliente(s) <span className="text-xs font-normal text-slate-500">(múltiplos: cria um agendamento por cliente)</span>
+            </label>
+            <div className="relative">
+              <div
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm flex items-center gap-2 min-h-[42px] cursor-pointer hover:border-[#C89F4D]"
+                onClick={() => setShowClientDropdown(!showClientDropdown)}
+              >
+                {clientIds.length === 0 ? (
+                  <span className="text-slate-500">Selecione um ou mais clientes...</span>
+                ) : clientIds.length === 1 ? (
+                  <span className="font-medium text-slate-900">
+                    {filteredClients.find((c) => c.id === clientIds[0])?.name ?? clientIds[0]}
+                  </span>
+                ) : (
+                  <span className="font-medium text-slate-900">{clientIds.length} clientes selecionados</span>
+                )}
+                <ChevronDown className={`h-4 w-4 ml-auto transition-transform ${showClientDropdown ? 'rotate-180' : ''}`} />
+              </div>
+              {showClientDropdown && (
+                <div className="absolute z-10 mt-1 w-full max-h-64 overflow-y-auto rounded-lg border border-slate-300 bg-white shadow-lg">
+                  <div className="p-2 border-b border-slate-200 flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      ref={(el) => {
+                        if (el) {
+                          el.indeterminate = clientIds.length > 0 && clientIds.length < filteredClients.length;
+                        }
+                      }}
+                      checked={clientIds.length === filteredClients.length && filteredClients.length > 0}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setClientIds(filteredClients.map((c) => c.id));
+                        } else {
+                          setClientIds([]);
+                        }
+                      }}
+                      className="rounded border-slate-300 text-[#C89F4D] h-4 w-4"
+                    />
+                    <span className="text-xs text-slate-600">
+                      {clientIds.length === filteredClients.length && filteredClients.length > 0
+                        ? 'Desmarcar todos'
+                        : 'Selecionar todos'}
+                    </span>
+                  </div>
+                  <div className="max-h-48 overflow-y-auto p-1">
+                    {filteredClients.map((c) => (
+                      <label
+                        key={c.id}
+                        className="flex items-center gap-2 px-2 py-1.5 hover:bg-slate-50 rounded cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={clientIds.includes(c.id)}
+                          onChange={(e) => {
+                            setClientIds((prev) =>
+                              e.target.checked ? [...prev, c.id] : prev.filter((id) => id !== c.id)
+                            );
+                          }}
+                          className="rounded border-slate-300 text-[#C89F4D] h-4 w-4"
+                        />
+                        <span className="text-sm text-slate-900 truncate">{c.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">Instrutor</label>
